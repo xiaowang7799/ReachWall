@@ -1,6 +1,5 @@
 #import "AxsReachWallRootListController.h"
 #import "AxsReachWallPreferences.h"
-#import "AxsReachWallConfig.h"
 #import "AxsReachWallImageCell.h"
 #import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
@@ -144,7 +143,8 @@
 
     // Remove any previously selected media (image or video) so a stale file
     // with a different extension cannot be picked up accidentally.
-    NSString *oldPath = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_customWallpaperPathValue];
+    id stored = axs_reachwall_readPreferences()[@"customWallpaperPath"];
+    NSString *oldPath = [stored isKindOfClass:[NSString class]] ? stored : nil;
     if (oldPath.length > 0 && ![oldPath isEqualToString:destinationPath]) {
         [manager removeItemAtPath:oldPath error:NULL];
     }
@@ -174,6 +174,12 @@
 }
 
 - (void)axs_reachwall_clearCustomWallpaper:(id)sender {
+    NSFileManager *manager = [NSFileManager defaultManager];
+    // Capture the path before clearing the preference, otherwise the file
+    // cannot be located once the key is removed.
+    id stored = axs_reachwall_readPreferences()[@"customWallpaperPath"];
+    NSString *current = [stored isKindOfClass:[NSString class]] ? stored : nil;
+
     NSError *error = nil;
     if (!axs_reachwall_writePreference(@"customWallpaperPath", nil, &error) ||
         !axs_reachwall_writePreference(@"customWallpaperType", nil, &error)) {
@@ -181,8 +187,6 @@
         [self reloadSpecifiers];
         return;
     }
-    NSFileManager *manager = [NSFileManager defaultManager];
-    NSString *current = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_customWallpaperPathValue];
     if (current.length > 0) [manager removeItemAtPath:current error:NULL];
     // Also clean up the legacy fixed-name file from older versions.
     [manager removeItemAtPath:axs_reachwall_legacyWallpaperPath() error:NULL];
