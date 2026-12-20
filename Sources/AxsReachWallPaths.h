@@ -25,3 +25,16 @@ static inline NSString *axs_reachwall_preferencesPath(void) {
     return path;
 #endif
 }
+
+// Custom wallpaper selected in the PreferenceLoader panel. The Tweak and the
+// panel share this path so the picker writes exactly where SpringBoard reads.
+// Like preferences, the mobile user volume is not relocated under the rootless
+// installation prefix; only Roothide applies its own jbroot container.
+static inline NSString *axs_reachwall_customWallpaperPath(void) {
+    NSString *path = @"/var/mobile/Library/AxsReachWall/wallpaper.png";
+#ifdef THEOS_PACKAGE_SCHEME_ROOTHIDE
+    return jbroot(path);
+#else
+    return path;
+#endif
+}

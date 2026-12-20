@@ -15,4 +15,7 @@ AxsReachWall_LIBRARIES = substrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
+SUBPROJECTS += AxsReachWallPrefs
+include $(THEOS_MAKE_PATH)/aggregate.mk
+
 

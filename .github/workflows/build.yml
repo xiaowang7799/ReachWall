@@ -45,7 +45,7 @@ jobs:
       - name: Bump Package Version
         id: bump
         run: |
-          VERSION="5.2.0-${{ github.run_number }}"
+          VERSION="5.3.0-${{ github.run_number }}"
           echo "Using version: $VERSION"
           sed -i '' "s/^Version: .*/Version: ${VERSION}/" control
           echo "package_version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -114,6 +114,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ github.token }}
-          tag_name: v5.2.0-${{ github.run_number }}
-          name: "半屏壁纸 v5.2.0-${{ github.run_number }}"
+          tag_name: v5.3.0-${{ github.run_number }}
+          name: "半屏壁纸 v5.3.0-${{ github.run_number }}"
           files: ./release-packages/*.deb

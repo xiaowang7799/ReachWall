@@ -2,7 +2,9 @@
 
 #import <objc/runtime.h>
 
+#import "AxsReachWallConfig.h"
 #import "AxsReachWallPrivate.h"
+#import "AxsReachWallPaths.h"
 
 static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 
@@ -78,6 +80,12 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 }
 
 - (void)axs_reachwall_loadCurrentWallpaper {
+    NSString *customPath = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_customWallpaperPathValue];
+    if (customPath.length > 0) {
+        [self axs_reachwall_loadImageFromPath:customPath];
+        return;
+    }
+
     Class<AxsReachWallWallpaperController> controllerClass =
         (Class<AxsReachWallWallpaperController>)objc_getClass("SBWallpaperController");
     id<AxsReachWallWallpaperController> wallpaperController = [controllerClass sharedInstance];
@@ -99,6 +107,26 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
             strongSelf.wallpaperImageView.image = image;
         });
     }];
+}
+
+- (void)axs_reachwall_loadImageFromPath:(NSString *)path {
+    if (path.length == 0) return;
+
+    NSUInteger request = self.requestGeneration;
+    __weak typeof(self) weakSelf = self;
+    // The selected file lives on the same mobile-user volume as SpringBoard,
+    // so reading it off-thread avoids blocking the reachability transition.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:NULL];
+        UIImage *image = data.length > 0 ? [UIImage imageWithData:data] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AxsReachWallOverlayController *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.isActive || request != strongSelf.requestGeneration) {
+                return;
+            }
+            strongSelf.wallpaperImageView.image = image;
+        });
+    });
 }
 
 @end

@@ -1,11 +1,11 @@
 Package: com.axs.reachwall
 Name: 半屏壁纸
-Version: 5.2.0
+Version: 5.3.0
 Architecture: iphoneos-arm
 Description: 便捷访问时，在上方空白区域显示当前主屏幕壁纸
 Maintainer: Axs
 Author: Axs
 Section: Axs-Tweaks
-Depends: mobilesubstrate
+Depends: mobilesubstrate, preferenceloader
 Icon: https://axs66.github.io/pro/icon/reachwall.png
 Sileodepiction: https://axs66.github.io/pro/sileodepiction/reachwall/js.json

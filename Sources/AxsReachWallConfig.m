@@ -56,6 +56,14 @@ static void axs_reachwall_preferencesDidChange(CFNotificationCenterRef center, v
     return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : YES;
 }
 
+- (NSString *)axs_reachwall_customWallpaperPathValue {
+    id value = [self axs_reachwall_valueForKey:@"customWallpaperPath" defaultValue:nil];
+    if ([value isKindOfClass:[NSString class]]) {
+        return [value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    return @"";
+}
+
 - (void)dealloc {
     CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                                             (__bridge const void *)self);

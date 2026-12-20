@@ -9,7 +9,7 @@
   "bundle": "com.apple.springboard",
   "sdk_version": "16.5",
   "minimum_ios": "14.0",
-  "preferences": false,
+  "preferences": true,
   "slider": false,
   "github_actions": true
 }
