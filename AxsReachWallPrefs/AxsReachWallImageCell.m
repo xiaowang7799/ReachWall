@@ -34,9 +34,12 @@
 - (void)axs_reachwall_reloadState {
     self.textLabel.text = self.specifier.name ?: @"";
     self.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    self.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     if (self.handler && [self.handler respondsToSelector:@selector(axs_reachwall_wallpaperPathForSpecifier:)]) {
         NSString *path = [self.handler axs_reachwall_wallpaperPathForSpecifier:self.specifier];
-        self.detailTextLabel.text = path.length > 0 ? path : @"未选择，点击选择图片";
+        // Show the file name instead of the full absolute path, which would
+        // be truncated in the narrow detail label.
+        self.detailTextLabel.text = path.length > 0 ? path.lastPathComponent : @"未选择，点击选择图片";
     } else {
         id detail = [self.specifier propertyForKey:@"detail"];
         NSString *detailText = ([detail isKindOfClass:[NSString class]]) ? detail : nil;

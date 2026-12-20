@@ -13,6 +13,8 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 @property (nonatomic, strong, nullable) UIImageView *wallpaperImageView;
 @property (nonatomic, assign, getter=isActive) BOOL active;
 @property (nonatomic, assign) NSUInteger requestGeneration;
+- (void)axs_reachwall_loadSystemWallpaper;
+- (void)axs_reachwall_loadImageFromPath:(NSString *)path;
 @end
 
 @implementation AxsReachWallOverlayController
@@ -85,7 +87,10 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
         [self axs_reachwall_loadImageFromPath:customPath];
         return;
     }
+    [self axs_reachwall_loadSystemWallpaper];
+}
 
+- (void)axs_reachwall_loadSystemWallpaper {
     Class<AxsReachWallWallpaperController> controllerClass =
         (Class<AxsReachWallWallpaperController>)objc_getClass("SBWallpaperController");
     id<AxsReachWallWallpaperController> wallpaperController = [controllerClass sharedInstance];
@@ -124,7 +129,14 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
             if (!strongSelf || !strongSelf.isActive || request != strongSelf.requestGeneration) {
                 return;
             }
-            strongSelf.wallpaperImageView.image = image;
+            if (image) {
+                strongSelf.wallpaperImageView.image = image;
+                return;
+            }
+            // The custom file may have been deleted or replaced with invalid
+            // data. Fall back to the live system wallpaper instead of leaving
+            // the reachability area blank.
+            [strongSelf axs_reachwall_loadSystemWallpaper];
         });
     });
 }

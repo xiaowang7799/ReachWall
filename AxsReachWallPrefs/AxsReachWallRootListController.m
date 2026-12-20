@@ -88,13 +88,18 @@
         return;
     }
 
-    if ([manager fileExistsAtPath:destinationPath] && ![manager removeItemAtPath:destinationPath error:&error]) {
+    // Confirm the file can actually be decoded as an image. Relying on the
+    // public.image UTI alone lets corrupt files through, which would leave
+    // SpringBoard's reachability area blank.
+    NSData *imageData = [NSData dataWithContentsOfURL:url];
+    UIImage *image = imageData.length > 0 ? [UIImage imageWithData:imageData] : nil;
+    if (!image) {
         [url stopAccessingSecurityScopedResource];
-        [self axs_reachwall_showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"无法替换旧的壁纸图片。"];
+        [self axs_reachwall_showAlertWithTitle:@"无效图片" message:@"无法读取该图片，请换一张再试。"];
         return;
     }
 
-    if (!([manager copyItemAtPath:url.path toPath:destinationPath error:&error])) {
+    if (![imageData writeToFile:destinationPath options:NSDataWritingAtomic error:&error]) {
         [url stopAccessingSecurityScopedResource];
         [self axs_reachwall_showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"无法保存选择的图片。"];
         return;
