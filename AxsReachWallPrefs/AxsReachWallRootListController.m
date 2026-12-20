@@ -1,5 +1,6 @@
 #import "AxsReachWallRootListController.h"
 #import "AxsReachWallPreferences.h"
+#import "AxsReachWallConfig.h"
 #import "AxsReachWallImageCell.h"
 #import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
