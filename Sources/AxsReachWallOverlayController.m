@@ -23,7 +23,7 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 }
 
 - (void)axs_reachwall_setActive:(BOOL)active manager:(SBReachabilityManager *)manager {
-    NSAssert(NSThread.isMainThread, @"ReachWall must update UIKit on the main thread");
+    NSAssert([NSThread isMainThread], @"ReachWall must update UIKit on the main thread");
     self.active = active;
     self.requestGeneration += 1;
 
@@ -39,7 +39,7 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 }
 
 - (void)axs_reachwall_updateLayoutWithManager:(SBReachabilityManager *)manager {
-    NSAssert(NSThread.isMainThread, @"ReachWall must update UIKit on the main thread");
+    NSAssert([NSThread isMainThread], @"ReachWall must update UIKit on the main thread");
     if (!self.isActive) {
         return;
     }
@@ -47,7 +47,7 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
     // Both iOS 14 and iOS 17 store this as _reachabilityWindow. KVC also
     // avoids introducing a second window into SpringBoard's reachability stack.
     UIWindow *window = [manager valueForKey:@"reachabilityWindow"];
-    if (![window isKindOfClass:UIWindow.class]) {
+    if (![window isKindOfClass:[UIWindow class]]) {
         return;
     }
     self.reachabilityWindow = window;
@@ -59,7 +59,7 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
         imageView.clipsToBounds = YES;
         imageView.userInteractionEnabled = NO;
         imageView.accessibilityElementsHidden = YES;
-        imageView.isAccessibilityElement = NO;
+        [imageView setIsAccessibilityElement:NO];
         self.wallpaperImageView = imageView;
     }
     if (imageView.superview != window) {

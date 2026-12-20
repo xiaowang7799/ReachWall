@@ -18,7 +18,7 @@ env:
 jobs:
   build:
     name: Build (${{ matrix.build_variant }})
-    runs-on: macos-14
+    runs-on: macos-latest
     outputs:
       package_version: ${{ steps.bump.outputs.package_version }}
     strategy:
@@ -32,8 +32,6 @@ jobs:
     steps:
       - name: Setup Xcode
         uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: '15.4'
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -84,6 +82,14 @@ jobs:
           sh build.sh "${{ matrix.build_variant }}"
           echo "=== .deb files ==="
           find ./packages -name "*.deb" -type f
+
+      - name: Rename debs per variant
+        run: |
+          for f in ./packages/*.deb; do
+            base="$(basename "$f" .deb)"
+            mv "$f" "./packages/${base}-${{ matrix.build_variant }}.deb"
+          done
+          ls -1 ./packages
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4

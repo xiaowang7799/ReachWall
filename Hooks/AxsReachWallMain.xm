@@ -9,7 +9,7 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
     void (^update)(void) = ^{
         [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_setActive:shouldActivate manager:manager];
     };
-    if (NSThread.isMainThread) {
+    if ([NSThread isMainThread]) {
         update();
     } else {
         dispatch_async(dispatch_get_main_queue(), update);
@@ -31,7 +31,7 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
     void (^update)(void) = ^{
         [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_updateLayoutWithManager:self];
     };
-    if (NSThread.isMainThread) {
+    if ([NSThread isMainThread]) {
         update();
     } else {
         dispatch_async(dispatch_get_main_queue(), update);
