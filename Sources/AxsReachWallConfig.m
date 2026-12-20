@@ -64,6 +64,20 @@ static void axs_reachwall_preferencesDidChange(CFNotificationCenterRef center, v
     return @"";
 }
 
+- (AxsReachWallMediaType)axs_reachwall_customWallpaperMediaType {
+    NSString *path = [self axs_reachwall_customWallpaperPathValue];
+    // Prefer the path extension, which always matches the actual saved file.
+    AxsReachWallMediaType inferred = axs_reachwall_mediaTypeForPath(path);
+    if (inferred != AxsReachWallMediaTypeNone) return inferred;
+    // Fall back to the explicit type preference for extension-less legacy paths.
+    id value = [self axs_reachwall_valueForKey:@"customWallpaperType" defaultValue:nil];
+    if ([value isKindOfClass:[NSString class]]) {
+        if ([value isEqualToString:@"video"]) return AxsReachWallMediaTypeVideo;
+        if ([value isEqualToString:@"image"]) return AxsReachWallMediaTypeImage;
+    }
+    return AxsReachWallMediaTypeNone;
+}
+
 - (void)dealloc {
     CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                                             (__bridge const void *)self);

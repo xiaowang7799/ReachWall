@@ -1,9 +1,11 @@
 #import "AxsReachWallRootListController.h"
 #import "AxsReachWallPreferences.h"
+#import "AxsReachWallConfig.h"
 #import "AxsReachWallImageCell.h"
 #import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <AVFoundation/AVFoundation.h>
 
 @interface AxsReachWallRootListController () <AxsReachWallImageCellHandler>
 @end
@@ -60,8 +62,10 @@
 }
 
 - (void)axs_reachwall_chooseWallpaperForSpecifier:(PSSpecifier *)specifier {
+    // Accept both still images and videos so the reachability area can show
+    // either a picture or a looping video.
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-        initForOpeningContentTypes:@[UTTypeImage] asCopy:YES];
+        initForOpeningContentTypes:@[UTTypeImage, UTTypeMovie] asCopy:YES];
     picker.allowsMultipleSelection = NO;
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
@@ -77,7 +81,49 @@
     // Treat that as normal and rely on the actual read attempt below.
     BOOL authorized = [url startAccessingSecurityScopedResource];
 
-    NSString *destinationPath = axs_reachwall_customWallpaperPath();
+    // Classify by the file extension, which is authoritative for the saved
+    // media. Fall back to the picker's declared type when there is no extension.
+    NSString *fileName = url.lastPathComponent;
+    AxsReachWallMediaType mediaType = axs_reachwall_mediaTypeForPath(fileName);
+    NSString *ext = fileName.pathExtension.lowercaseString;
+    if (mediaType == AxsReachWallMediaTypeNone) {
+        if ([url.typeIdentifier isEqualToString:UTTypeMovie.identifier]) {
+            mediaType = AxsReachWallMediaTypeVideo;
+            if (ext.length == 0) ext = @"mov";
+        } else {
+            mediaType = AxsReachWallMediaTypeImage;
+            if (ext.length == 0) ext = @"png";
+        }
+    }
+
+    NSData *mediaData = [NSData dataWithContentsOfURL:url];
+    if (mediaData.length == 0) {
+        if (authorized) [url stopAccessingSecurityScopedResource];
+        [self axs_reachwall_showAlertWithTitle:@"读取失败" message:@"无法读取该文件，请换一个再试。"];
+        return;
+    }
+
+    // Validate the payload before persisting it. A corrupt file would leave
+    // the reachability area blank (or a video that never plays).
+    BOOL valid = NO;
+    NSString *invalidMessage = nil;
+    if (mediaType == AxsReachWallMediaTypeVideo) {
+        AVAsset *asset = [AVAsset assetWithURL:url];
+        valid = asset.isPlayable && asset.duration.value > 0;
+        invalidMessage = @"无法播放该视频，请换一个再试。";
+    } else {
+        valid = [UIImage imageWithData:mediaData] != nil;
+        invalidMessage = @"无法读取该图片，请换一张再试。";
+    }
+    if (!valid) {
+        if (authorized) [url stopAccessingSecurityScopedResource];
+        [self axs_reachwall_showAlertWithTitle:@"无效文件" message:invalidMessage];
+        return;
+    }
+
+    // Keep the original extension so SpringBoard can decode/play the media.
+    NSString *savedName = [NSString stringWithFormat:@"wallpaper.%@", ext];
+    NSString *destinationPath = axs_reachwall_customWallpaperPathForName(savedName);
     NSString *destinationDirectory = [destinationPath stringByDeletingLastPathComponent];
     NSFileManager *manager = [NSFileManager defaultManager];
     NSError *error = nil;
@@ -88,25 +134,23 @@
         return;
     }
 
-    // Confirm the file can actually be decoded as an image. Relying on the
-    // public.image UTI alone lets corrupt files through, which would leave
-    // SpringBoard's reachability area blank.
-    NSData *imageData = [NSData dataWithContentsOfURL:url];
-    UIImage *image = imageData.length > 0 ? [UIImage imageWithData:imageData] : nil;
-    if (!image) {
-        if (authorized) [url stopAccessingSecurityScopedResource];
-        [self axs_reachwall_showAlertWithTitle:@"无效图片" message:@"无法读取该图片，请换一张再试。"];
-        return;
+    // Remove any previously selected media (image or video) so a stale file
+    // with a different extension cannot be picked up accidentally.
+    NSString *oldPath = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_customWallpaperPathValue];
+    if (oldPath.length > 0 && ![oldPath isEqualToString:destinationPath]) {
+        [manager removeItemAtPath:oldPath error:NULL];
     }
 
-    if (![imageData writeToFile:destinationPath options:NSDataWritingAtomic error:&error]) {
+    if (![mediaData writeToFile:destinationPath options:NSDataWritingAtomic error:&error]) {
         if (authorized) [url stopAccessingSecurityScopedResource];
-        [self axs_reachwall_showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"无法保存选择的图片。"];
+        [self axs_reachwall_showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"无法保存选择的文件。"];
         return;
     }
     if (authorized) [url stopAccessingSecurityScopedResource];
 
-    if (!axs_reachwall_writePreference(@"customWallpaperPath", destinationPath, &error)) {
+    NSString *typeValue = (mediaType == AxsReachWallMediaTypeVideo) ? @"video" : @"image";
+    if (!axs_reachwall_writePreference(@"customWallpaperType", typeValue, &error) ||
+        !axs_reachwall_writePreference(@"customWallpaperPath", destinationPath, &error)) {
         [self axs_reachwall_showAlertWithTitle:@"设置未保存" message:error.localizedDescription ?: @"请检查配置文件路径和写入权限。"];
         [self reloadSpecifiers];
         return;
@@ -123,13 +167,17 @@
 
 - (void)axs_reachwall_clearCustomWallpaper:(id)sender {
     NSError *error = nil;
-    if (!axs_reachwall_writePreference(@"customWallpaperPath", nil, &error)) {
+    if (!axs_reachwall_writePreference(@"customWallpaperPath", nil, &error) ||
+        !axs_reachwall_writePreference(@"customWallpaperType", nil, &error)) {
         [self axs_reachwall_showAlertWithTitle:@"设置未保存" message:error.localizedDescription ?: @"请检查配置文件路径和写入权限。"];
         [self reloadSpecifiers];
         return;
     }
-    NSString *path = axs_reachwall_customWallpaperPath();
-    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    NSFileManager *manager = [NSFileManager defaultManager];
+    NSString *current = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_customWallpaperPathValue];
+    if (current.length > 0) [manager removeItemAtPath:current error:NULL];
+    // Also clean up the legacy fixed-name file from older versions.
+    [manager removeItemAtPath:axs_reachwall_legacyWallpaperPath() error:NULL];
     [self reloadSpecifiers];
 }
 

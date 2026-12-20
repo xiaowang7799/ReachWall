@@ -39,11 +39,11 @@
         NSString *path = [self.handler axs_reachwall_wallpaperPathForSpecifier:self.specifier];
         // Show the file name instead of the full absolute path, which would
         // be truncated in the narrow detail label.
-        self.detailTextLabel.text = path.length > 0 ? path.lastPathComponent : @"未选择，点击选择图片";
+        self.detailTextLabel.text = path.length > 0 ? path.lastPathComponent : @"未选择，点击选择图片或视频";
     } else {
         id detail = [self.specifier propertyForKey:@"detail"];
         NSString *detailText = ([detail isKindOfClass:[NSString class]]) ? detail : nil;
-        self.detailTextLabel.text = (detailText.length > 0) ? detailText : @"未选择，点击选择图片";
+        self.detailTextLabel.text = (detailText.length > 0) ? detailText : @"未选择，点击选择图片或视频";
     }
 }
 
