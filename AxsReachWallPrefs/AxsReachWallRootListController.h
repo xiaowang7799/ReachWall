@@ -3,5 +3,5 @@
 #import <Preferences/PSListController.h>
 #import <UIKit/UIKit.h>
 
-@interface AxsReachWallRootListController : PSListController <UIDocumentPickerViewControllerDelegate>
+@interface AxsReachWallRootListController : PSListController <UIDocumentPickerDelegate>
 @end

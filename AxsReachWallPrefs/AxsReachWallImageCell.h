@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface AxsReachWallImageCell : PSTableCell
 @property (nonatomic, weak) id<AxsReachWallImageCellHandler> handler;
+- (void)axs_reachwall_reloadState;
 @end
 
 NS_ASSUME_NONNULL_END

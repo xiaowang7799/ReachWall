@@ -3,6 +3,7 @@
 #import "AxsReachWallImageCell.h"
 #import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 @interface AxsReachWallRootListController () <AxsReachWallImageCellHandler>
 @end
@@ -59,9 +60,9 @@
 }
 
 - (void)axs_reachwall_chooseWallpaperForSpecifier:(PSSpecifier *)specifier {
-    UIDocumentPickerViewController *picker =
-        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.image"]
-                                                       allowMultiple:NO];
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+        initForOpeningContentTypes:@[UTTypeImage] asCopy:YES];
+    picker.allowsMultipleSelection = NO;
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
@@ -71,11 +72,10 @@
     NSURL *url = urls.firstObject;
     if (!url) return;
 
+    // asCopy:YES returns a URL inside our own container, which is not
+    // security-scoped; startAccessingSecurityScopedResource then returns NO.
+    // Treat that as normal and rely on the actual read attempt below.
     BOOL authorized = [url startAccessingSecurityScopedResource];
-    if (!authorized) {
-        [self axs_reachwall_showAlertWithTitle:@"无法读取图片" message:@"请重新选择并允许访问该图片。"];
-        return;
-    }
 
     NSString *destinationPath = axs_reachwall_customWallpaperPath();
     NSString *destinationDirectory = [destinationPath stringByDeletingLastPathComponent];
@@ -83,7 +83,7 @@
     NSError *error = nil;
     if (![manager createDirectoryAtPath:destinationDirectory
             withIntermediateDirectories:YES attributes:nil error:&error]) {
-        [url stopAccessingSecurityScopedResource];
+        if (authorized) [url stopAccessingSecurityScopedResource];
         [self axs_reachwall_showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"无法创建壁纸保存目录。"];
         return;
     }
@@ -94,17 +94,17 @@
     NSData *imageData = [NSData dataWithContentsOfURL:url];
     UIImage *image = imageData.length > 0 ? [UIImage imageWithData:imageData] : nil;
     if (!image) {
-        [url stopAccessingSecurityScopedResource];
+        if (authorized) [url stopAccessingSecurityScopedResource];
         [self axs_reachwall_showAlertWithTitle:@"无效图片" message:@"无法读取该图片，请换一张再试。"];
         return;
     }
 
     if (![imageData writeToFile:destinationPath options:NSDataWritingAtomic error:&error]) {
-        [url stopAccessingSecurityScopedResource];
+        if (authorized) [url stopAccessingSecurityScopedResource];
         [self axs_reachwall_showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"无法保存选择的图片。"];
         return;
     }
-    [url stopAccessingSecurityScopedResource];
+    if (authorized) [url stopAccessingSecurityScopedResource];
 
     if (!axs_reachwall_writePreference(@"customWallpaperPath", destinationPath, &error)) {
         [self axs_reachwall_showAlertWithTitle:@"设置未保存" message:error.localizedDescription ?: @"请检查配置文件路径和写入权限。"];
