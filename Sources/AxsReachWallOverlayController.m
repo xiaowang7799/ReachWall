@@ -13,6 +13,10 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 @property (nonatomic, strong, nullable) UIImageView *wallpaperImageView;
 @property (nonatomic, assign, getter=isActive) BOOL active;
 @property (nonatomic, assign) NSUInteger requestGeneration;
+// Raw wallpaper image data observed from the system wallpaper controller.
+// A serial queue guards it because the hook may fire off the main thread.
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSData *> *wallpaperDataCache;
+@property (nonatomic, strong) dispatch_queue_t cacheQueue;
 - (void)axs_reachwall_loadSystemWallpaper;
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path;
 @end
@@ -26,6 +30,31 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
         instance = [[self alloc] init];
     });
     return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _wallpaperDataCache = [NSMutableDictionary dictionary];
+        _cacheQueue = dispatch_queue_create("com.axs.reachwall.wallpaper-cache",
+                                            DISPATCH_QUEUE_CONCURRENT);
+    }
+    return self;
+}
+
+- (void)axs_reachwall_cacheWallpaperData:(NSData *)data forVariant:(NSInteger)variant {
+    if (data.length == 0) return;
+    dispatch_barrier_async(self.cacheQueue, ^{
+        self.wallpaperDataCache[@(variant)] = data;
+    });
+}
+
+- (NSData *)axs_reachwall_cachedWallpaperDataForVariant:(NSInteger)variant {
+    __block NSData *data = nil;
+    dispatch_sync(self.cacheQueue, ^{
+        data = self.wallpaperDataCache[@(variant)];
+    });
+    return data;
 }
 
 - (void)axs_reachwall_setActive:(BOOL)active manager:(SBReachabilityManager *)manager {
@@ -91,19 +120,17 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 }
 
 - (void)axs_reachwall_loadSystemWallpaper {
-    Class<AxsReachWallWallpaperController> controllerClass =
-        (Class<AxsReachWallWallpaperController>)objc_getClass("SBWallpaperController");
-    id<AxsReachWallWallpaperController> wallpaperController = [controllerClass sharedInstance];
-    if (![wallpaperController respondsToSelector:@selector(fetchOriginalImageDataForVariant:completionHandler:)]) {
-        return;
-    }
+    // iOS 14/17 do not expose a two-argument fetch method on
+    // SBWallpaperController. The real image data arrives through the
+    // SBWallpaperServerDelegate callback, which the tweak observes and caches.
+    NSData *data = [self axs_reachwall_cachedWallpaperDataForVariant:AxsReachWallHomeScreenWallpaperVariant];
+    if (data.length == 0) return;
 
     NSUInteger request = self.requestGeneration;
     __weak typeof(self) weakSelf = self;
-    [wallpaperController fetchOriginalImageDataForVariant:AxsReachWallHomeScreenWallpaperVariant
-                                        completionHandler:^(NSData *data) {
-        // Decoding away from the main thread keeps SpringBoard's gesture smooth.
-        UIImage *image = data.length > 0 ? [UIImage imageWithData:data] : nil;
+    // Decode off the main thread to keep SpringBoard's gesture smooth.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UIImage *image = [UIImage imageWithData:data];
         dispatch_async(dispatch_get_main_queue(), ^{
             AxsReachWallOverlayController *strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.isActive || request != strongSelf.requestGeneration) {
@@ -111,7 +138,7 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
             }
             strongSelf.wallpaperImageView.image = image;
         });
-    }];
+    });
 }
 
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path {
