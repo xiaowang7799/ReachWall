@@ -201,28 +201,23 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
     id controller = [objc_getClass("SBWallpaperController") performSelector:@selector(sharedInstance)];
     if (!controller) return nil;
 
-    // iOS 17 exposes _wallpaperViewForVariant:; iOS 14 exposes wallpaperView:.
-    NSArray *viewSelectors = @[@"_wallpaperViewForVariant:", @"wallpaperViewForVariant:", @"wallpaperView"];
-    for (NSString *name in viewSelectors) {
-        SEL sel = NSSelectorFromString(name);
-        if (![controller respondsToSelector:sel]) continue;
-        @try {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-            id view = [name containsString:@":"] ? [controller performSelector:sel withObject:@(AxsReachWallHomeScreenWallpaperVariant)]
-                                                 : [controller performSelector:sel];
-#pragma clang diagnostic pop
-            if (!view) continue;
-            // PBUIWallpaperView (iOS 17) and SBFWallpaperView (iOS 14) both
-            // carry a wallpaperImage; try the common names.
-            NSArray *imageKeys = @[@"wallpaperImage", @"untreatedWallpaperImage", @"image"];
-            for (NSString *key in imageKeys) {
-                id image = [view valueForKey:key];
-                if ([image isKindOfClass:[UIImage class]]) return image;
-            }
-        } @catch (NSException *exception) {
-            continue;
+    // _wallpaperViewForVariant: takes a scalar (long long), so it must be
+    // invoked with objc_msgSend rather than performSelector:withObject:.
+    SEL sel = NSSelectorFromString(@"_wallpaperViewForVariant:");
+    if (![controller respondsToSelector:sel]) return nil;
+    @try {
+        id (*msgSend)(id, SEL, long long) = (id (*)(id, SEL, long long))objc_msgSend;
+        id view = msgSend(controller, sel, (long long)AxsReachWallHomeScreenWallpaperVariant);
+        if (!view) return nil;
+        // PBUIWallpaperView (iOS 17) and SBFWallpaperView (iOS 14) both carry
+        // a wallpaperImage; try the common keys as a fallback.
+        NSArray *imageKeys = @[@"wallpaperImage", @"untreatedWallpaperImage"];
+        for (NSString *key in imageKeys) {
+            id image = [view valueForKey:key];
+            if ([image isKindOfClass:[UIImage class]]) return image;
         }
+    } @catch (NSException *exception) {
+        return nil;
     }
     return nil;
 }

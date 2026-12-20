@@ -87,7 +87,15 @@
     AxsReachWallMediaType mediaType = axs_reachwall_mediaTypeForPath(fileName);
     NSString *ext = fileName.pathExtension.lowercaseString;
     if (mediaType == AxsReachWallMediaTypeNone) {
-        if ([url.typeIdentifier isEqualToString:UTTypeMovie.identifier]) {
+        // No recognizable extension: read the file's UTI via resource values.
+        // NSURLTypeIdentifierKey returns a plain NSString on every SDK.
+        NSString *typeIdentifier = nil;
+        NSDictionary *values = [url resourceValuesForKeys:@[NSURLTypeIdentifierKey] error:NULL];
+        id contentType = values[NSURLTypeIdentifierKey];
+        if ([contentType isKindOfClass:[NSString class]]) {
+            typeIdentifier = contentType;
+        }
+        if (UTTypeMovie && [typeIdentifier isEqualToString:UTTypeMovie.identifier]) {
             mediaType = AxsReachWallMediaTypeVideo;
             if (ext.length == 0) ext = @"mov";
         } else {
