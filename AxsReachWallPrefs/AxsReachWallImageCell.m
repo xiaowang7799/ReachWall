@@ -39,8 +39,8 @@
         self.detailTextLabel.text = path.length > 0 ? path : @"未选择，点击选择图片";
     } else {
         id detail = [self.specifier propertyForKey:@"detail"];
-        self.detailTextLabel.text = [detail isKindOfClass:[NSString class]] && detail.length > 0
-            ? detail : @"未选择，点击选择图片";
+        NSString *detailText = ([detail isKindOfClass:[NSString class]]) ? detail : nil;
+        self.detailTextLabel.text = (detailText.length > 0) ? detailText : @"未选择，点击选择图片";
     }
 }
 
