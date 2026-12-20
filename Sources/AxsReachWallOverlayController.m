@@ -1,5 +1,7 @@
 #import "AxsReachWallOverlayController.h"
 
+#import <objc/runtime.h>
+
 #import "AxsReachWallPrivate.h"
 
 static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
@@ -76,7 +78,9 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 }
 
 - (void)axs_reachwall_loadCurrentWallpaper {
-    SBWallpaperController *wallpaperController = [SBWallpaperController sharedInstance];
+    Class<AxsReachWallWallpaperController> controllerClass =
+        (Class<AxsReachWallWallpaperController>)objc_getClass("SBWallpaperController");
+    id<AxsReachWallWallpaperController> wallpaperController = [controllerClass sharedInstance];
     if (![wallpaperController respondsToSelector:@selector(fetchOriginalImageDataForVariant:completionHandler:)]) {
         return;
     }

@@ -11,7 +11,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) double effectiveReachabilityYOffset;
 @end
 
-@interface SBWallpaperController : NSObject
+// Resolved with objc_getClass to avoid a link-time class symbol.
+@protocol AxsReachWallWallpaperController <NSObject>
 + (instancetype)sharedInstance;
 - (void)fetchOriginalImageDataForVariant:(NSInteger)variant
                        completionHandler:(void (^)(NSData *_Nullable data))completionHandler;
