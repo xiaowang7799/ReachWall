@@ -9,6 +9,7 @@
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <mach/mach.h>
+#import <math.h>
 
 #import "AxsReachWallConfig.h"
 #import "AxsReachWallPreferences.h"
@@ -178,6 +179,92 @@ static NSString *axs_reachwall_thermalText(void) {
     }
 }
 
+#pragma mark - Device temperature (HID sensor, Celsius)
+
+// iOS has no public temperature API. The HID event system exposes temperature
+// sensor services (AppleVendor page 0xff00 / usage 5) whose events carry a
+// Celsius reading. Symbols are resolved at runtime: no private IOKit header
+// and no extra framework link are needed, so CI builds stay clean. If the API
+// is unavailable or returns nothing, callers fall back to the thermal level.
+typedef void *AXSHIDClientRef;
+typedef void *AXSHIDEventRef;
+typedef void *AXSHIDServiceRef;
+typedef AXSHIDClientRef (*AXSHIDCreateFn)(CFAllocatorRef);
+typedef void (*AXSHIDSetMatchingFn)(AXSHIDClientRef, CFDictionaryRef);
+typedef CFArrayRef (*AXSHIDCopyServicesFn)(AXSHIDClientRef);
+typedef AXSHIDEventRef (*AXSHIDCopyEventFn)(AXSHIDServiceRef, int64_t, int32_t, int64_t);
+typedef double (*AXSHIDGetFloatFn)(AXSHIDEventRef, int32_t);
+
+static AXSHIDCreateFn axsHIDCreate;
+static AXSHIDSetMatchingFn axsHIDSetMatching;
+static AXSHIDCopyServicesFn axsHIDCopyServices;
+static AXSHIDCopyEventFn axsHIDCopyEvent;
+static AXSHIDGetFloatFn axsHIDGetFloat;
+static AXSHIDClientRef axsTempClient;
+static CFArrayRef axsTempServices;
+static NSTimeInterval axsTempLastDiscovery;
+
+static void axs_reachwall_initTemperatureReader(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        axsHIDCreate = (AXSHIDCreateFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreate");
+        axsHIDSetMatching = (AXSHIDSetMatchingFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientSetMatching");
+        axsHIDCopyServices = (AXSHIDCopyServicesFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCopyServices");
+        axsHIDCopyEvent = (AXSHIDCopyEventFn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyEvent");
+        axsHIDGetFloat = (AXSHIDGetFloatFn)dlsym(RTLD_DEFAULT, "IOHIDEventGetFloatValue");
+    });
+}
+
+// Returns NAN when no usable sensor reading is available. The client and the
+// service list are cached (services rediscovered every 60s, as reference HID
+// sensor readers do) so a 2s refresh costs only a handful of CF calls.
+static double axs_reachwall_temperatureCelsius(void) {
+    axs_reachwall_initTemperatureReader();
+    if (!axsHIDCreate || !axsHIDSetMatching || !axsHIDCopyServices ||
+        !axsHIDCopyEvent || !axsHIDGetFloat) return NAN;
+
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (!axsTempClient) {
+        axsTempClient = axsHIDCreate(kCFAllocatorDefault);
+        if (!axsTempClient) return NAN;
+        NSDictionary *matching = @{ @"PrimaryUsagePage": @(0xff00),
+                                    @"PrimaryUsage": @(5) };
+        axsHIDSetMatching(axsTempClient, (__bridge CFDictionaryRef)matching);
+    }
+    if (!axsTempServices || now - axsTempLastDiscovery >= 60.0) {
+        if (axsTempServices) CFRelease(axsTempServices);
+        axsTempServices = axsHIDCopyServices(axsTempClient);
+        axsTempLastDiscovery = now;
+    }
+    if (!axsTempServices) return NAN;
+
+    // kIOHIDEventTypeTemperature = 15
+    // kIOHIDEventFieldTemperatureLevel = IOHIDEventFieldBase(15) = 15 << 16
+    enum { kAXSTemperatureEventType = 15, kAXSTemperatureField = 15 << 16 };
+    double highest = NAN;
+    CFIndex count = CFArrayGetCount(axsTempServices);
+    for (CFIndex i = 0; i < count && i < 24; i++) {
+        AXSHIDServiceRef service = (AXSHIDServiceRef)CFArrayGetValueAtIndex(axsTempServices, i);
+        if (!service) continue;
+        AXSHIDEventRef event = axsHIDCopyEvent(service, kAXSTemperatureEventType, 0, 0);
+        if (!event) continue;
+        double value = axsHIDGetFloat(event, kAXSTemperatureField);
+        CFRelease(event);
+        // Ignore zeros / out-of-range garbage and report the hottest die.
+        if (isfinite(value) && value > 5.0 && value < 95.0 &&
+            (isnan(highest) || value > highest)) {
+            highest = value;
+        }
+    }
+    return highest;
+}
+
+static NSString *axs_reachwall_temperatureText(void) {
+    double celsius = axs_reachwall_temperatureCelsius();
+    if (isfinite(celsius)) return [NSString stringWithFormat:@"温度 %.1f°C", celsius];
+    return axs_reachwall_thermalText();
+}
+
 #pragma mark - MediaRemote
 
 typedef void (*AXSMRGetNowPlayingInfo)(dispatch_queue_t, void (^)(CFDictionaryRef));
@@ -235,9 +322,10 @@ static void axs_reachwall_sendMRCommand(unsigned int command) {
 @property (nonatomic, strong) UIView *axs_infoBar;
 @property (nonatomic, strong) UILabel *axs_infoLabel;
 @property (nonatomic, assign) NSUInteger axs_infoLineCount;
-// CPU text is produced by the timer (needs two samples); thermal is read on
-// demand inside updateInfoBar.
+// CPU needs two samples and the HID sensor read is comparatively heavier, so
+// both texts are produced by the timer and cached on the container.
 @property (nonatomic, copy) NSString *axs_cpuText;
+@property (nonatomic, copy) NSString *axs_thermalText;
 @property (nonatomic, strong) UIView *axs_musicBar;
 @property (nonatomic, strong) UIImageView *axs_artworkView;
 @property (nonatomic, strong) NSData *axs_lastArtworkData;
@@ -354,6 +442,10 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
         self.axs_vignetteLayer = vignette;
 
         UIView *infoBar = axs_reachwall_barBackground();
+        // No dark panel behind the info text; the wallpaper shows through. A
+        // soft shadow on the label keeps white text readable on light media.
+        infoBar.backgroundColor = UIColor.clearColor;
+        infoBar.clipsToBounds = NO;
         UILabel *infoLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         infoLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
         infoLabel.textColor = UIColor.whiteColor;
@@ -361,6 +453,10 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
         infoLabel.numberOfLines = 0;
         infoLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         infoLabel.userInteractionEnabled = NO;
+        infoLabel.layer.shadowColor = UIColor.blackColor.CGColor;
+        infoLabel.layer.shadowOpacity = 0.9;
+        infoLabel.layer.shadowRadius = 3.0;
+        infoLabel.layer.shadowOffset = CGSizeZero;
         [infoBar addSubview:infoLabel];
         [self addSubview:infoBar];
         self.axs_infoBar = infoBar;
@@ -731,7 +827,7 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
         [parts addObject:self.axs_cpuText ?: @"CPU --"];
     }
     if ([config axs_reachwall_boolForKey:@"infoThermal" defaultValue:NO]) {
-        [parts addObject:axs_reachwall_thermalText()];
+        [parts addObject:self.axs_thermalText ?: axs_reachwall_thermalText()];
     }
     NSString *custom = [config axs_reachwall_stringForKey:@"infoCustomText" defaultValue:@""];
     if (custom.length > 0) [parts addObject:custom];
@@ -1162,6 +1258,16 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     } else if (container.axs_cpuText) {
         axsCPUHasBaseline = NO;
         container.axs_cpuText = nil;
+    }
+    BOOL thermalOn = showInfo && [config axs_reachwall_boolForKey:@"infoThermal"
+                                                     defaultValue:NO];
+    if (thermalOn) {
+        NSString *text = axs_reachwall_temperatureText();
+        if (![container.axs_thermalText isEqualToString:text]) {
+            container.axs_thermalText = text;
+        }
+    } else if (container.axs_thermalText) {
+        container.axs_thermalText = nil;
     }
     if (showInfo) [container axs_reachwall_updateInfoBar];
 

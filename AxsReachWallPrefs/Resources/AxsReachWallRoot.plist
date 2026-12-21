@@ -114,7 +114,7 @@
         <dict>
             <key>cell</key><string>PSGroupCell</string>
             <key>label</key><string>信息叠加条</string>
-            <key>footerText</key><string>默认贴屏幕边缘竖排逐行显示，避开灵动岛；关闭「竖排逐行」可恢复居中横条。水平/垂直位置可微调，负值向左/上，正值向右/下。</string>
+            <key>footerText</key><string>默认贴屏幕边缘竖排逐行显示，避开灵动岛；关闭「竖排逐行」可恢复居中横条。水平/垂直位置可微调，负值向左/上，正值向右/下。温度优先显示传感器实时摄氏度，读不到时回退系统热等级。</string>
         </dict>
         <dict>
             <key>cell</key><string>PSSwitchCell</string>
@@ -160,7 +160,7 @@
         </dict>
         <dict>
             <key>cell</key><string>PSSwitchCell</string>
-            <key>label</key><string>发热状态（系统热等级）</string>
+            <key>label</key><string>温度（实时摄氏度）</string>
             <key>key</key><string>infoThermal</string>
             <key>defaults</key><string>com.axs.reachwall</string>
             <key>default</key><false/>
