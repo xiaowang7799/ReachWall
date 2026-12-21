@@ -101,6 +101,7 @@ static dispatch_once_t axsWallpaperCacheOnce;
 - (void)axs_reachwall_loadVideoFromPath:(NSString *)path;
 - (AxsReachWallWallpaperContainer *)axs_reachwall_ensureContainer;
 - (UIWindow *)axs_reachwall_ensureWindow;
+- (UIWindow *)axs_reachwall_findReachabilityWindow;
 - (CGFloat)axs_reachwall_reachabilityOffset;
 - (void)axs_reachwall_preferencesDidChange:(NSNotification *)notification;
 - (UIView *)axs_reachwall_findTopWallpaperViewInView:(UIView *)root;
@@ -194,6 +195,24 @@ static dispatch_once_t axsWallpaperCacheOnce;
     window.hidden = YES;
     _axsWindow = window;
     return window;
+}
+
+- (UIWindow *)axs_reachwall_findReachabilityWindow {
+    UIApplication *app = [UIApplication sharedApplication];
+    Class reachClass = NSClassFromString(@"SBReachabilityWindow");
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    for (UIScene *scene in app.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
+        }
+    }
+    for (UIWindow *window in windows) {
+        if ((reachClass && [window isKindOfClass:reachClass]) ||
+            [NSStringFromClass(window.class) containsString:@"Reachability"]) {
+            return window;
+        }
+    }
+    return nil;
 }
 
 - (CGFloat)axs_reachwall_reachabilityOffset {
@@ -291,76 +310,38 @@ static dispatch_once_t axsWallpaperCacheOnce;
     return nil;
 }
 
-- (void)axs_reachwall_attachToReachabilityWindowIfNeeded {
+- (BOOL)axs_reachwall_attachToReachabilityWindowIfNeeded {
     if (![NSThread isMainThread]) {
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf axs_reachwall_attachToReachabilityWindowIfNeeded];
         });
-        return;
+        return NO;
     }
 
     AxsReachWallWallpaperContainer *container = [self axs_reachwall_ensureContainer];
-    if (_axsWindow) return;
+    if (_axsWindow) return NO;
+
     @try {
-        UIApplication *app = [UIApplication sharedApplication];
-        Class reachClass = NSClassFromString(@"SBReachabilityWindow");
-        UIView *topView = nil;
-        UIWindow *reachWindow = nil;
+        UIWindow *reachWindow = [self axs_reachwall_findReachabilityWindow];
+        if (!reachWindow) return NO;
 
-        // UIApplication.windows is deprecated since iOS 15; collect windows
-        // through the connected window scenes instead.
-        NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-        for (UIScene *scene in app.connectedScenes) {
-            if ([scene isKindOfClass:[UIWindowScene class]]) {
-                [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
-            }
-        }
-
-        for (UIWindow *window in windows) {
-            BOOL isReach = (reachClass && [window isKindOfClass:reachClass]) ||
-                           [NSStringFromClass(window.class) containsString:@"Reachability"];
-            if (isReach && !reachWindow) reachWindow = window;
-            UIView *found = [self axs_reachwall_findTopWallpaperViewInView:window];
-            if (found && isReach) {
-                topView = found;
-                break;
-            }
-        }
-
-        if (topView) {
-            self.suppressReloadOnAttach = YES;
-            [self axs_reachwall_attachToBackgroundView:topView];
-            self.suppressReloadOnAttach = NO;
-            return;
-        }
-
-        // Last resort: pin the container to the exposed top area of the
-        // reachability window using the reported Y offset. This guarantees the
-        // wallpaper never lands in the lower (app) half.
-        if (!reachWindow || container.superview) return;
+        // Attach directly to the live Reachability window with an explicit
+        // top-area frame. Private effect views are unreliable across iOS
+        // builds and were putting the media in the lower (app) half.
         [container removeFromSuperview];
+        CGRect bounds = reachWindow.bounds;
+        CGFloat offset = [self axs_reachwall_reachabilityOffset];
+        container.frame = CGRectMake(bounds.origin.x, bounds.origin.y,
+                                     bounds.size.width, offset);
+        container.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                     UIViewAutoresizingFlexibleBottomMargin;
         [reachWindow addSubview:container];
         [reachWindow bringSubviewToFront:container];
-
-        SBReachabilityManager *manager = (SBReachabilityManager *)
-            [NSClassFromString(@"SBReachabilityManager") performSelector:@selector(sharedInstance)];
-        CGFloat offset = 0;
-        if ([manager respondsToSelector:@selector(effectiveReachabilityYOffset)]) {
-            offset = (CGFloat)[manager effectiveReachabilityYOffset];
-        }
-        CGFloat screenHeight = UIScreen.mainScreen.bounds.size.height;
-        if (offset < 80 || offset > screenHeight - 80) offset = screenHeight * 0.4;
-
-        container.translatesAutoresizingMaskIntoConstraints = NO;
-        [NSLayoutConstraint activateConstraints:@[
-            [container.topAnchor constraintEqualToAnchor:reachWindow.topAnchor constant:0.0],
-            [container.leadingAnchor constraintEqualToAnchor:reachWindow.leadingAnchor constant:0.0],
-            [container.trailingAnchor constraintEqualToAnchor:reachWindow.trailingAnchor constant:0.0],
-            [container.heightAnchor constraintEqualToConstant:offset]
-        ]];
         [container layoutIfNeeded];
+        return YES;
     } @catch (__unused NSException *exception) {
+        return NO;
     }
 }
 
@@ -385,6 +366,9 @@ static dispatch_once_t axsWallpaperCacheOnce;
 
     @try {
         AxsReachWallWallpaperContainer *container = [self axs_reachwall_ensureContainer];
+        // Multiple hooks can report the same activation; avoid rebuilding the
+        // player and reattaching when already showing in the top area.
+        if (active && self.isActive && container.superview) return;
         self.active = active;
         self.requestGeneration += 1;
 
@@ -399,27 +383,27 @@ static dispatch_once_t axsWallpaperCacheOnce;
             return;
         }
 
-        // Use a dedicated top-area window. Private Reachability views differ
-        // across iOS builds and kept placing the media in the lower (app) half;
-        // an explicit window with the reported Y offset always lands in the
-        // exposed upper area.
-        UIWindow *window = [self axs_reachwall_ensureWindow];
-        if (window) {
-            CGRect bounds = window.windowScene.coordinateSpace.bounds;
-            if (CGRectIsEmpty(bounds)) bounds = UIScreen.mainScreen.bounds;
-            window.frame = CGRectMake(bounds.origin.x, bounds.origin.y,
-                                      bounds.size.width,
-                                      [self axs_reachwall_reachabilityOffset]);
-            [container removeFromSuperview];
-            container.frame = window.bounds;
-            container.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                         UIViewAutoresizingFlexibleHeight;
-            [window addSubview:container];
-            [window bringSubviewToFront:container];
-            [container layoutIfNeeded];
-            window.hidden = NO;
-        } else {
-            [self axs_reachwall_attachToReachabilityWindowIfNeeded];
+        // Attach to the real Reachability window with an explicit top frame.
+        // This is the visible window that owns the exposed upper area, so the
+        // wallpaper cannot end up in the lower (app) half.
+        BOOL attached = [self axs_reachwall_attachToReachabilityWindowIfNeeded];
+        if (!attached) {
+            UIWindow *window = [self axs_reachwall_ensureWindow];
+            if (window) {
+                CGRect bounds = window.windowScene.coordinateSpace.bounds;
+                if (CGRectIsEmpty(bounds)) bounds = UIScreen.mainScreen.bounds;
+                window.frame = CGRectMake(bounds.origin.x, bounds.origin.y,
+                                          bounds.size.width,
+                                          [self axs_reachwall_reachabilityOffset]);
+                [container removeFromSuperview];
+                container.frame = window.bounds;
+                container.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                             UIViewAutoresizingFlexibleHeight;
+                [window addSubview:container];
+                [window bringSubviewToFront:container];
+                [container layoutIfNeeded];
+                window.hidden = NO;
+            }
         }
         [self axs_reachwall_loadCurrentWallpaper];
     } @catch (__unused NSException *exception) {

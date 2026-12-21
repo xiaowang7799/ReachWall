@@ -53,10 +53,10 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
     %orig(animated);
     void (^attach)(void) = ^{
         @try {
-            UIView *view = self.view;
-            if ([view isKindOfClass:[UIView class]]) {
-                [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_attachToBackgroundView:view];
-            }
+            // The Reachability window/background is now present: activate the
+            // overlay from here too, independent of the manager callback.
+            [[AxsReachWallOverlayController axs_reachwall_shared]
+                axs_reachwall_setActive:YES manager:nil];
         } @catch (__unused NSException *exception) {
         }
     };
@@ -79,7 +79,8 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
     if (!self.window) return;
     void (^attach)(void) = ^{
         @try {
-            [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_attachToBackgroundView:self];
+            [[AxsReachWallOverlayController axs_reachwall_shared]
+                axs_reachwall_setActive:YES manager:nil];
         } @catch (__unused NSException *exception) {
         }
     };
