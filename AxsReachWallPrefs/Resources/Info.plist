@@ -6,6 +6,12 @@
     <key>CFBundleIdentifier</key><string>com.axs.reachwall.preferences</string>
     <key>CFBundleName</key><string>半屏壁纸</string>
     <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+    </array>
+    <key>CFBundleAllowMixedLocalizations</key><false/>
     <key>CFBundleShortVersionString</key><string>5.3.0</string>
     <key>CFBundleVersion</key><string>5.3.0</string>
     <key>NSPrincipalClass</key><string>AxsReachWallRootListController</string>

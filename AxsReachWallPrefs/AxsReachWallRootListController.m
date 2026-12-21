@@ -40,9 +40,9 @@ typedef NS_ENUM(NSInteger, AxsReachWallPickerPurpose) {
 
         [items addObject:[PSSpecifier preferenceSpecifierNamed:@"关于我们" target:self
                      set:nil get:nil detail:nil cell:PSGroupCell edit:nil]];
-        [self axs_reachwall_addButton:@"Sileo 越狱源" action:@selector(axs_reachwall_openRepository:) to:items];
-        [self axs_reachwall_addButton:@"TG分享频道" action:@selector(axs_reachwall_openTelegram:) to:items];
-        [self axs_reachwall_addButton:@"QQ交流群组" action:@selector(axs_reachwall_openQQ:) to:items];
+        [self axs_reachwall_addButton:@"搞基三叶草" action:@selector(axs_reachwall_openRepository:) to:items];
+        [self axs_reachwall_addButton:@"搞基三叶草" action:@selector(axs_reachwall_openTelegram:) to:items];
+        [self axs_reachwall_addButton:@"搞基三叶草" action:@selector(axs_reachwall_openQQ:) to:items];
         _specifiers = items;
     }
     return _specifiers;
