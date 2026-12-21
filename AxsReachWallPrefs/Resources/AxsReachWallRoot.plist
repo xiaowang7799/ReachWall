@@ -297,21 +297,28 @@
         <dict>
             <key>cell</key><string>PSGroupCell</string>
             <key>label</key><string>自动化与情景</string>
-            <key>footerText</key><string>高温或低电量时自动停视频、关闭模糊与暗化并拉长刷新间隔；情景壁纸可按时间段或充电状态在两套媒体间切换。</string>
+            <key>footerText</key><string>高温或低电量时自动停视频、关闭模糊与暗化并拉长刷新间隔；情景壁纸可按时间段或充电状态在两套媒体间切换。视频省电会略微放慢视频并关闭其上的实时模糊，显著降低发热。</string>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>视频省电（降低解码负载）</string>
+            <key>key</key><string>videoPowerSave</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
         </dict>
         <dict>
             <key>cell</key><string>PSSwitchCell</string>
             <key>label</key><string>高温 / 低电量自动降级</string>
             <key>key</key><string>autoThrottleEnabled</string>
             <key>defaults</key><string>com.axs.reachwall</string>
-            <key>default</key><false/>
+            <key>default</key><true/>
         </dict>
         <dict>
             <key>cell</key><string>PSSliderCell</string>
             <key>label</key><string>降级温度阈值（°C）</string>
             <key>key</key><string>thermalThreshold</string>
             <key>defaults</key><string>com.axs.reachwall</string>
-            <key>default</key><real>40</real>
+            <key>default</key><real>39</real>
             <key>min</key><real>30</real>
             <key>max</key><real>60</real>
             <key>isContinuous</key><false/>
@@ -322,7 +329,7 @@
             <key>label</key><string>降级电量阈值（%）</string>
             <key>key</key><string>batteryThreshold</string>
             <key>defaults</key><string>com.axs.reachwall</string>
-            <key>default</key><real>20</real>
+            <key>default</key><real>25</real>
             <key>min</key><real>5</real>
             <key>max</key><real>50</real>
             <key>isContinuous</key><false/>

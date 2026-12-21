@@ -227,5 +227,13 @@ static void axs_reachwall_update(BOOL active) {
 // tweak dylib was actually loaded/injected at all.
 %ctor {
     NSLog(@"[ReachWall] tweak dylib loaded (ctor)");
-    axs_reachwall_appendLog(@"tweak dylib loaded (ctor)");
+    // File I/O on every SpringBoard start is only worth it when diagnostics
+    // were explicitly requested; the syslog line above is always available.
+    @try {
+        if ([[AxsReachWallConfig axs_reachwall_shared]
+                axs_reachwall_boolForKey:@"diagnosticsEnabled" defaultValue:NO]) {
+            axs_reachwall_appendLog(@"tweak dylib loaded (ctor)");
+        }
+    } @catch (__unused NSException *exception) {
+    }
 }

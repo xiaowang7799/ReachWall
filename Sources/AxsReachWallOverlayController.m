@@ -45,6 +45,10 @@ static BOOL axsInteractionsActive = NO;
 BOOL axs_reachwall_interactionsActive(void) { return axsInteractionsActive; }
 
 static BOOL axsLowPowerMode = YES;
+// Slowing a looping wallpaper video slightly cuts decoder and compositor work
+// roughly in proportion to the playback rate, with no extra view layers.
+static BOOL axsVideoPowerSave = YES;
+static CGFloat const AxsReachWallPowerSavePlaybackRate = 0.75;
 static BOOL axsDiagnosticsEnabled = NO;
 static NSString *axsLogDirectory;
 static NSFileHandle *axsLogHandle;
@@ -207,6 +211,12 @@ static AXSHIDGetFloatFn axsHIDGetFloat;
 static AXSHIDClientRef axsTempClient;
 static CFArrayRef axsTempServices;
 static NSTimeInterval axsTempLastDiscovery;
+// A HID temperature query walks up to 24 sensor services. Sampling it on
+// every timer tick was one of the measurable SpringBoard CPU costs, and the
+// die temperature cannot meaningfully change within a few seconds anyway.
+static double axsTempCachedCelsius = 0.0;
+static NSTimeInterval axsTempLastRead = -1000.0;
+static NSTimeInterval const AxsReachWallTemperatureSampleInterval = 8.0;
 
 static void axs_reachwall_initTemperatureReader(void) {
     static dispatch_once_t once;
@@ -221,46 +231,54 @@ static void axs_reachwall_initTemperatureReader(void) {
 
 // Returns NAN when no usable sensor reading is available. The client and the
 // service list are cached (services rediscovered every 60s, as reference HID
-// sensor readers do) so a 2s refresh costs only a handful of CF calls.
+// sensor readers do). The reading itself is cached for 8s: the HID query walks
+// up to 24 sensor services and was one of the measurable CPU costs, while the
+// die temperature cannot meaningfully change within a few seconds.
 static double axs_reachwall_temperatureCelsius(void) {
     axs_reachwall_initTemperatureReader();
-    if (!axsHIDCreate || !axsHIDSetMatching || !axsHIDCopyServices ||
-        !axsHIDCopyEvent || !axsHIDGetFloat) return NAN;
-
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (!axsTempClient) {
-        axsTempClient = axsHIDCreate(kCFAllocatorDefault);
-        if (!axsTempClient) return NAN;
-        NSDictionary *matching = @{ @"PrimaryUsagePage": @(0xff00),
-                                    @"PrimaryUsage": @(5) };
-        axsHIDSetMatching(axsTempClient, (__bridge CFDictionaryRef)matching);
+    if (now - axsTempLastRead < AxsReachWallTemperatureSampleInterval) {
+        return axsTempCachedCelsius;
     }
-    if (!axsTempServices || now - axsTempLastDiscovery >= 60.0) {
-        if (axsTempServices) CFRelease(axsTempServices);
-        axsTempServices = axsHIDCopyServices(axsTempClient);
-        axsTempLastDiscovery = now;
-    }
-    if (!axsTempServices) return NAN;
-
-    // kIOHIDEventTypeTemperature = 15
-    // kIOHIDEventFieldTemperatureLevel = IOHIDEventFieldBase(15) = 15 << 16
-    enum { kAXSTemperatureEventType = 15, kAXSTemperatureField = 15 << 16 };
-    double highest = NAN;
-    CFIndex count = CFArrayGetCount(axsTempServices);
-    for (CFIndex i = 0; i < count && i < 24; i++) {
-        AXSHIDServiceRef service = (AXSHIDServiceRef)CFArrayGetValueAtIndex(axsTempServices, i);
-        if (!service) continue;
-        AXSHIDEventRef event = axsHIDCopyEvent(service, kAXSTemperatureEventType, 0, 0);
-        if (!event) continue;
-        double value = axsHIDGetFloat(event, kAXSTemperatureField);
-        CFRelease(event);
-        // Ignore zeros / out-of-range garbage and report the hottest die.
-        if (isfinite(value) && value > 5.0 && value < 95.0 &&
-            (isnan(highest) || value > highest)) {
-            highest = value;
+    axsTempLastRead = now;
+    double result = NAN;
+    if (axsHIDCreate && axsHIDSetMatching && axsHIDCopyServices &&
+        axsHIDCopyEvent && axsHIDGetFloat) {
+        if (!axsTempClient) {
+            axsTempClient = axsHIDCreate(kCFAllocatorDefault);
+            if (axsTempClient) {
+                NSDictionary *matching = @{ @"PrimaryUsagePage": @(0xff00),
+                                            @"PrimaryUsage": @(5) };
+                axsHIDSetMatching(axsTempClient, (__bridge CFDictionaryRef)matching);
+            }
+        }
+        if (axsTempClient && (!axsTempServices || now - axsTempLastDiscovery >= 60.0)) {
+            if (axsTempServices) CFRelease(axsTempServices);
+            axsTempServices = axsHIDCopyServices(axsTempClient);
+            axsTempLastDiscovery = now;
+        }
+        if (axsTempServices) {
+            // kIOHIDEventTypeTemperature = 15
+            // kIOHIDEventFieldTemperatureLevel = IOHIDEventFieldBase(15) = 15 << 16
+            enum { kAXSTemperatureEventType = 15, kAXSTemperatureField = 15 << 16 };
+            CFIndex count = CFArrayGetCount(axsTempServices);
+            for (CFIndex i = 0; i < count && i < 24; i++) {
+                AXSHIDServiceRef service = (AXSHIDServiceRef)CFArrayGetValueAtIndex(axsTempServices, i);
+                if (!service) continue;
+                AXSHIDEventRef event = axsHIDCopyEvent(service, kAXSTemperatureEventType, 0, 0);
+                if (!event) continue;
+                double value = axsHIDGetFloat(event, kAXSTemperatureField);
+                CFRelease(event);
+                // Ignore zeros / out-of-range garbage and report the hottest die.
+                if (isfinite(value) && value > 5.0 && value < 95.0 &&
+                    (isnan(result) || value > result)) {
+                    result = value;
+                }
+            }
         }
     }
-    return highest;
+    axsTempCachedCelsius = result;
+    return result;
 }
 
 static NSString *axs_reachwall_temperatureText(void) {
@@ -1223,6 +1241,8 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 - (void)axs_reachwall_showImage:(nullable UIImage *)image;
 - (void)axs_reachwall_loadCurrentWallpaper;
 - (void)axs_reachwall_stopVideo;
+- (void)axs_reachwall_applyVideoPowerSave;
+- (void)axs_reachwall_applyBlurPowerSave;
 - (NSString *)axs_reachwall_currentMediaPath;
 - (NSArray<NSString *> *)axs_reachwall_playlist;
 - (void)axs_reachwall_startTimers;
@@ -1286,6 +1306,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         [config axs_reachwall_boolForKey:@"longPressMenu" defaultValue:NO] ||
         [config axs_reachwall_boolForKey:@"showMusicControls" defaultValue:YES];
     axsLowPowerMode = lowPower;
+    axsVideoPowerSave = [config axs_reachwall_boolForKey:@"videoPowerSave" defaultValue:YES];
     axsInteractionsActive = interactions;
     axsHapticEnabled = [config axs_reachwall_boolForKey:@"hapticEnabled" defaultValue:YES];
     axsDiagnosticsEnabled = [config axs_reachwall_boolForKey:@"diagnosticsEnabled" defaultValue:NO];
@@ -1331,9 +1352,11 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     [self axs_reachwall_refreshFeatureFlags];
     axs_reachwall_invalidatePlaylist();
     self.player.muted = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_isVideoMuted];
+    [self axs_reachwall_applyVideoPowerSave];
     AxsReachWallWallpaperContainer *container = _wallpaperContainer;
     if (container) {
         [container axs_reachwall_applyConfiguration];
+        [self axs_reachwall_applyBlurPowerSave];
         if (self.isActive) {
             [self axs_reachwall_loadCurrentWallpaper];
             if (wasLowPower != axsLowPowerMode) [self axs_reachwall_startTimers];
@@ -1366,7 +1389,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 // read and the battery value are cheap, and the client/services are cached.
 - (void)axs_reachwall_evaluateThrottle {
     AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
-    if (![config axs_reachwall_boolForKey:@"autoThrottleEnabled" defaultValue:NO]) {
+    if (![config axs_reachwall_boolForKey:@"autoThrottleEnabled" defaultValue:YES]) {
         if (axsThrottleActive) {
             axsThrottleActive = NO;
             [self axs_reachwall_startTimers];
@@ -1377,10 +1400,10 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         }
         return;
     }
-    double thermalLimit = [config axs_reachwall_doubleForKey:@"thermalThreshold" defaultValue:40.0];
-    if (thermalLimit < 30.0 || thermalLimit > 60.0) thermalLimit = 40.0;
-    double batteryLimit = [config axs_reachwall_doubleForKey:@"batteryThreshold" defaultValue:20.0];
-    if (batteryLimit < 5.0 || batteryLimit > 50.0) batteryLimit = 20.0;
+    double thermalLimit = [config axs_reachwall_doubleForKey:@"thermalThreshold" defaultValue:39.0];
+    if (thermalLimit < 30.0 || thermalLimit > 60.0) thermalLimit = 39.0;
+    double batteryLimit = [config axs_reachwall_doubleForKey:@"batteryThreshold" defaultValue:25.0];
+    if (batteryLimit < 5.0 || batteryLimit > 50.0) batteryLimit = 25.0;
     double celsius = axs_reachwall_temperatureCelsius();
     UIDevice *device = [UIDevice currentDevice];
     if (!device.batteryMonitoringEnabled) device.batteryMonitoringEnabled = YES;
@@ -1589,6 +1612,9 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
             [self axs_reachwall_refreshMusic];
             [self axs_reachwall_writeStatusNow];
             [self axs_reachwall_applyParallax];
+            // Check the thermal/battery state right away instead of waiting
+            // for the fifth timer tick (up to 15s in low power mode).
+            [self axs_reachwall_evaluateThrottle];
         }
     } @catch (NSException *exception) {
         AXSLog(@"activate exception: %@ %@", exception.name, exception.reason);
@@ -1652,14 +1678,46 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     self.player = nil;
 }
 
+// A looping AVPlayer decodes and composites frames for as long as Reachability
+// is open. Playing at 0.75x keeps the wallpaper alive while cutting roughly a
+// quarter of that work; the looper still cycles normally at the slower rate.
+- (void)axs_reachwall_applyVideoPowerSave {
+    if (!self.player || self.player.rate <= 0.0) return;
+    CGFloat rate = axsVideoPowerSave ? AxsReachWallPowerSavePlaybackRate : 1.0;
+    if (fabs(self.player.rate - rate) > 0.01) self.player.rate = rate;
+}
+
+// A live UIVisualEffectView blur over a running video forces the GPU to
+// re-blur every frame. Suppress it in low power mode and restore it when the
+// media switches back to a still image.
+- (void)axs_reachwall_applyBlurPowerSave {
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    if (!container) return;
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    CGFloat blur = (CGFloat)[config axs_reachwall_doubleForKey:@"effectBlur" defaultValue:0.0];
+    blur = MIN(MAX(blur, 0.0), 1.0);
+    if (axsThrottleActive ||
+        (axsLowPowerMode && axsVideoPowerSave && !container.axs_videoView.hidden)) blur = 0.0;
+    container.axs_blurView.alpha = blur;
+    container.axs_blurView.hidden = blur < 0.01;
+}
+
 #pragma mark - Timers, info bar and music
+
+// Fewer wake-ups is the single biggest lever on SpringBoard CPU time here.
+// Even the fastest cadence is 2s now; low power (default) is 3s and the
+// thermal/battery throttle is 6s.
+static NSTimeInterval axs_reachwall_timerInterval(void) {
+    if (axsThrottleActive) return 6.0;
+    return axsLowPowerMode ? 3.0 : 2.0;
+}
 
 - (void)axs_reachwall_startTimers {
     [self axs_reachwall_stopTimers];
     self.refreshTick = 0;
     self.lastNetworkBytes = axs_reachwall_networkBytes();
     self.lastSlideshowSwitch = [NSDate date];
-    NSTimeInterval interval = axsThrottleActive ? 4.0 : (axsLowPowerMode ? 2.0 : 1.0);
+    NSTimeInterval interval = axs_reachwall_timerInterval();
     __weak typeof(self) weakSelf = self;
     self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:interval repeats:YES
                                                         block:^(NSTimer *timer) {
@@ -1692,21 +1750,25 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     }
 
     BOOL showInfo = [config axs_reachwall_boolForKey:@"showInfoBar" defaultValue:YES];
-    // Skip the getifaddrs syscall entirely when the speed item is not shown.
-    if (showInfo && [config axs_reachwall_boolForKey:@"infoNetwork" defaultValue:YES]) {
+    // getifaddrs walks every interface; sample it on alternate ticks instead of
+    // every wake-up. The label keeps the previous value in between.
+    BOOL sampleSyscalls = (self.refreshTick % 2 == 0);
+    if (showInfo && sampleSyscalls &&
+        [config axs_reachwall_boolForKey:@"infoNetwork" defaultValue:YES]) {
         uint64_t bytes = axs_reachwall_networkBytes();
         uint64_t previous = self.lastNetworkBytes;
         self.lastNetworkBytes = bytes;
         container.axs_infoLabel.accessibilityHint = bytes > previous
             ? axs_reachwall_formatSpeed(bytes - previous) : @"0 B/s";
     }
-    // CPU load needs a delta between two samples; one host_statistics call per
-    // tick is negligible compared to the label/layout work already done here.
+    // CPU load needs a delta between two samples; alternate ticks are enough.
     BOOL cpuOn = showInfo && [config axs_reachwall_boolForKey:@"infoCPU" defaultValue:NO];
     if (cpuOn) {
-        double usage = axs_reachwall_cpuUsagePercent();
-        container.axs_cpuText = usage >= 0.0
-            ? [NSString stringWithFormat:@"CPU %.0f%%", usage] : @"CPU --";
+        if (sampleSyscalls) {
+            double usage = axs_reachwall_cpuUsagePercent();
+            container.axs_cpuText = usage >= 0.0
+                ? [NSString stringWithFormat:@"CPU %.0f%%", usage] : @"CPU --";
+        }
     } else if (container.axs_cpuText) {
         axsCPUHasBaseline = NO;
         container.axs_cpuText = nil;
@@ -1726,15 +1788,17 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     // Advance the progress bar locally; NowPlaying itself is polled slowly.
     if ([config axs_reachwall_boolForKey:@"showMusicProgress" defaultValue:YES] &&
         container.axs_musicDuration > 0.0 && !container.axs_musicBar.hidden) {
-        container.axs_musicElapsed += axsThrottleActive ? 4.0 : (axsLowPowerMode ? 2.0 : 1.0);
+        container.axs_musicElapsed += axs_reachwall_timerInterval();
         container.axs_musicElapsed = MIN(container.axs_musicElapsed, container.axs_musicDuration);
         [container setNeedsLayout];
     }
-    if (self.refreshTick % 10 == 0) [self axs_reachwall_writeStatusNow];
+    // status.plist is only consumed by the "run self check" button, so a
+    // minute-scale write cadence is plenty and avoids constant file I/O.
+    if (self.refreshTick % 20 == 0) [self axs_reachwall_writeStatusNow];
 
-    // Low power: poll NowPlaying every 6s (2s timer * 3). Music control taps
-    // trigger an explicit refresh, so button feedback stays immediate.
-    NSUInteger musicEvery = axsLowPowerMode ? 3 : 2;
+    // NowPlaying is polled at most every 6s (12s while throttled). Music
+    // control taps trigger an explicit refresh, so feedback stays immediate.
+    NSUInteger musicEvery = axsThrottleActive ? 2 : (axsLowPowerMode ? 2 : 3);
     if (self.refreshTick % musicEvery == 0) [self axs_reachwall_refreshMusic];
 
     if (![config axs_reachwall_boolForKey:@"slideshowEnabled" defaultValue:NO]) return;
@@ -1919,7 +1983,10 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         if (!strongSelf || !strongSelf.isActive || generation != strongSelf.requestGeneration) return;
         if (strongSelf.tapGeneration != token) return;
         if (strongSelf.player.rate > 0) [strongSelf.player pause];
-        else [strongSelf.player play];
+        else {
+            [strongSelf.player play];
+            [strongSelf axs_reachwall_applyVideoPowerSave];
+        }
         AXSLog(@"quick action: toggle pause");
     });
 }
@@ -1982,7 +2049,10 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     switch (index) {
         case 0:
             if (self.player.rate > 0) [self.player pause];
-            else [self.player play];
+            else {
+                [self.player play];
+                [self axs_reachwall_applyVideoPowerSave];
+            }
             break;
         case 1:
             [self axs_reachwall_nextWallpaper];
@@ -2105,6 +2175,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     container.axs_imageView.image = image;
     container.axs_imageView.hidden = (image == nil);
     container.axs_videoView.hidden = YES;
+    [self axs_reachwall_applyBlurPowerSave];
     AXSLog(@"showImage: %@ frame=%@", image ? @"ok" : @"nil",
            NSStringFromCGRect(container.axs_imageView.frame));
     [self axs_reachwall_applyParallax];
@@ -2161,7 +2232,9 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         container.axs_imageView.hidden = YES;
         container.axs_imageView.image = nil;
         container.axs_videoView.hidden = NO;
+        [self axs_reachwall_applyBlurPowerSave];
         [player play];
+        self.player.rate = axsVideoPowerSave ? AxsReachWallPowerSavePlaybackRate : 1.0;
         AXSLog(@"showVideo: frame=%@ muted=%d",
                NSStringFromCGRect(container.axs_videoView.frame), player.muted);
     } @catch (NSException *exception) {
