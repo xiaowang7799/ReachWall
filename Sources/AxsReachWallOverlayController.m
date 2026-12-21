@@ -355,7 +355,7 @@ static dispatch_once_t axsWallpaperCacheOnce;
 
 #pragma mark - Lifecycle
 
-- (void)axs_reachwall_setActive:(BOOL)active manager:(SBReachabilityManager *)manager {
+- (void)axs_reachwall_setActive:(BOOL)active manager:(nullable SBReachabilityManager *)manager {
     if (![NSThread isMainThread]) {
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
