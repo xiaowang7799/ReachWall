@@ -76,6 +76,7 @@ static CGFloat axs_reachwall_appTop(void) {
 @property (nonatomic, strong) UIImageView *axs_imageView;
 @property (nonatomic, strong) UIView *axs_videoView;
 - (CGRect)axs_reachwall_contentRect;
+- (CGFloat)axs_reachwall_realTop;
 @end
 
 @implementation AxsReachWallWallpaperContainer
@@ -86,9 +87,12 @@ static CGFloat axs_reachwall_appTop(void) {
         self.userInteractionEnabled = NO;
         self.accessibilityElementsHidden = YES;
         [self setIsAccessibilityElement:NO];
-        // Clip to the effect view so media never bleeds into the lower
-        // (moved-down app) half of the screen.
-        self.clipsToBounds = YES;
+        // Do NOT clip here. Reachability translates the whole window down by
+        // appTop without UIKit reporting it, so the visible top strip lives at
+        // NEGATIVE y in this container's coordinates. Clipping to bounds would
+        // cut exactly the part we need to show. The content layers below clip
+        // themselves to the measured strip instead.
+        self.clipsToBounds = NO;
 
         // Gradient fallback: a soft blue tone reminiscent of a default
         // wallpaper. Always beneath the image/video layers.
@@ -124,35 +128,44 @@ static CGFloat axs_reachwall_appTop(void) {
     return self;
 }
 
-// Verified approach used by ReachPlayer-style tweaks: the reported position of
-// the effect view may not include the hidden Reachability window translation.
+// Verified against MusicStuff/SpringBoard/MSReach.m (ReachPlayer-style tweak):
+// Reachability moves the whole window down by the app's offset in a way UIKit's
+// coordinate conversions do NOT see. The real on-screen top of a view pinned
+// into that window is therefore `reported.origin.y + appTop` whenever UIKit
+// still reports the untranslated geometry.
+- (CGFloat)axs_reachwall_realTop {
+    CGFloat appTop = axs_reachwall_appTop();
+    CGFloat screenHeight = UIScreen.mainScreen.bounds.size.height;
+    UIWindow *window = self.window;
+    if (!window) return appTop;  // no window info yet: assume the hidden move
+
+    id<UICoordinateSpace> space = (window.screen ?: UIScreen.mainScreen).coordinateSpace;
+    CGRect reported = [self convertRect:self.bounds toCoordinateSpace:space];
+    // "unmoved" covers both shapes seen in the wild:
+    //  • iOS 16: UIKit reports the effect view as a short top strip (~78 pt).
+    //  • iOS 17.3.1: UIKit reports a full-screen view (the window translation
+    //    is applied below UIKit, so bounds stay 430x932).
+    // In both cases the whole window has really been pushed down by appTop.
+    BOOL unmoved = CGRectGetMaxY(reported) < appTop - 100 ||
+                   reported.size.height >= screenHeight - 100;
+    CGFloat realTop = reported.origin.y + (unmoved ? appTop : 0.0);
+    if (!isfinite(realTop) || realTop < 0) realTop = appTop;
+    return realTop;
+}
+
 - (CGRect)axs_reachwall_contentRect {
     CGRect bounds = self.bounds;
     CGFloat width = bounds.size.width;
     if (width < 10) return bounds;
 
     CGFloat appTop = axs_reachwall_appTop();
-    CGFloat realTop = 0;
-    UIWindow *window = self.window;
-    if (window) {
-        id<UICoordinateSpace> space = (window.screen ?: UIScreen.mainScreen).coordinateSpace;
-        CGRect reported = [self convertRect:bounds toCoordinateSpace:space];
-        BOOL unmoved = CGRectGetMaxY(reported) < appTop - 100;
-        realTop = reported.origin.y + (unmoved ? appTop : 0.0);
-    }
+    CGFloat realTop = [self axs_reachwall_realTop];
+    // The visible strip on screen is [0, appTop]. In this view's own
+    // coordinates that is [-realTop, -realTop + appTop].
     CGFloat y = -realTop;
     CGFloat h = appTop;
     if (!isfinite(y) || !isfinite(h) || h < 80) return bounds;
-
-    CGRect visible = CGRectMake(0.0, y, width, h);
-    // If the reported bounds and the visible strip barely overlap, the hidden
-    // translation model does not apply on this firmware: just fill the bounds.
-    CGRect intersection = CGRectIntersection(bounds, visible);
-    if (CGRectIsNull(intersection) ||
-        intersection.size.height < MIN(bounds.size.height, h) * 0.25) {
-        return bounds;
-    }
-    return visible;
+    return CGRectMake(0.0, y, width, h);
 }
 
 - (void)layoutSubviews {
@@ -173,8 +186,26 @@ static CGFloat axs_reachwall_appTop(void) {
 
 #pragma mark - Overlay controller
 
+// Depth-first search for the first view of a given class (or whose class name
+// contains `needle`), skipping the root. Used to find SBWallpaperEffectView
+// when the private ivar is not reachable on this firmware.
+static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *needle,
+                                         UIView *exclude) {
+    if (![root isKindOfClass:[UIView class]]) return nil;
+    if (root != exclude) {
+        if (cls && [root isKindOfClass:cls]) return root;
+        if (needle && [NSStringFromClass(root.class) containsString:needle]) return root;
+    }
+    for (UIView *subview in root.subviews) {
+        UIView *found = axs_reachwall_findSubview(subview, cls, needle, exclude);
+        if (found) return found;
+    }
+    return nil;
+}
+
 @interface AxsReachWallOverlayController ()
 @property (nonatomic, strong) AxsReachWallWallpaperContainer *wallpaperContainer;
+@property (nonatomic, strong) NSArray<NSLayoutConstraint *> *pinConstraints;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) AVQueuePlayer *player;
 @property (nonatomic, strong) AVPlayerLooper *playerLooper;
@@ -184,7 +215,8 @@ static CGFloat axs_reachwall_appTop(void) {
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path;
 - (void)axs_reachwall_loadVideoFromPath:(NSString *)path;
 - (AxsReachWallWallpaperContainer *)axs_reachwall_ensureContainer;
-- (UIView *)axs_reachwall_topEffectViewIn:(UIView *)backgroundView;
+- (UIView *)axs_reachwall_topEffectViewIn:(UIView *)backgroundView
+                                    source:(NSString * _Nullable * _Nullable)source;
 - (void)axs_reachwall_preferencesDidChange:(NSNotification *)notification;
 - (nullable UIImage *)axs_reachwall_liveSystemWallpaperImage;
 - (void)axs_reachwall_showImage:(nullable UIImage *)image;
@@ -261,17 +293,35 @@ static CGFloat axs_reachwall_appTop(void) {
 }
 
 // _topWallpaperEffectView is the SBWallpaperEffectView iOS uses for the
-// exposed upper area. Falls back to the wallpaper container view or the
-// background view itself if the ivar moved in a future firmware.
-- (UIView *)axs_reachwall_topEffectViewIn:(UIView *)backgroundView {
+// exposed upper area. MusicStuff/MSReach.m uses exactly this ivar and nothing
+// else; a fallback is kept only so the tweak stays functional if it moves.
+- (UIView *)axs_reachwall_topEffectViewIn:(UIView *)backgroundView
+                                    source:(NSString * _Nullable * _Nullable)source {
+    if (source) *source = @"fallback:bg";
     if (![backgroundView isKindOfClass:[UIView class]]) return nil;
-    NSArray<NSString *> *names = @[@"_topWallpaperEffectView", @"_wallpaperContainerView"];
-    for (NSString *name in names) {
-        Ivar ivar = class_getInstanceVariable(object_getClass(backgroundView),
-                                              name.UTF8String);
-        if (!ivar) continue;
-        id candidate = object_getIvar(backgroundView, ivar);
-        if ([candidate isKindOfClass:[UIView class]]) return candidate;
+
+    Ivar ivar = class_getInstanceVariable(object_getClass(backgroundView),
+                                          "_topWallpaperEffectView");
+    id candidate = ivar ? object_getIvar(backgroundView, ivar) : nil;
+    if ([candidate isKindOfClass:[UIView class]]) {
+        if (source) *source = @"ivar:_topWallpaperEffectView";
+        return candidate;
+    }
+
+    UIView *found = axs_reachwall_findSubview(backgroundView,
+                        NSClassFromString(@"SBWallpaperEffectView"),
+                        @"WallpaperEffect", backgroundView);
+    if (found) {
+        if (source) *source = @"class:SBWallpaperEffectView";
+        return found;
+    }
+
+    Ivar containerIvar = class_getInstanceVariable(object_getClass(backgroundView),
+                                                   "_wallpaperContainerView");
+    id container = containerIvar ? object_getIvar(backgroundView, containerIvar) : nil;
+    if ([container isKindOfClass:[UIView class]]) {
+        if (source) *source = @"ivar:_wallpaperContainerView";
+        return container;
     }
     return backgroundView;
 }
@@ -295,35 +345,48 @@ static CGFloat axs_reachwall_appTop(void) {
             return;
         }
 
-        UIView *topView = [self axs_reachwall_topEffectViewIn:backgroundView];
+        NSString *source = nil;
+        UIView *topView = [self axs_reachwall_topEffectViewIn:backgroundView source:&source];
         AxsReachWallWallpaperContainer *container = [self axs_reachwall_ensureContainer];
         BOOL alreadyShowing = self.isActive && container.superview;
         self.active = YES;
         if (!alreadyShowing) self.requestGeneration += 1;
 
-        CGRect targetFrame = topView.bounds;
-        if (CGRectIsEmpty(targetFrame) || targetFrame.size.width < 10) {
-            targetFrame = backgroundView.bounds;
-        }
-        if (CGRectIsEmpty(targetFrame) || targetFrame.size.width < 10) {
-            targetFrame = UIScreen.mainScreen.bounds;
-        }
+        // Pin with Auto Layout to the effect view's edges, exactly as the
+        // verified ReachPlayer-style tweak does. Setting a frame by hand loses
+        // against Reachability's own layout/transform passes.
         if (container.superview != topView) {
+            if (self.pinConstraints.count) {
+                [NSLayoutConstraint deactivateConstraints:self.pinConstraints];
+            }
+            self.pinConstraints = nil;
             [container removeFromSuperview];
-            container.frame = targetFrame;
-            container.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                         UIViewAutoresizingFlexibleHeight;
+            container.translatesAutoresizingMaskIntoConstraints = NO;
             [topView addSubview:container];
-        } else {
-            container.frame = targetFrame;
+            self.pinConstraints = @[
+                [container.topAnchor constraintEqualToAnchor:topView.topAnchor],
+                [container.bottomAnchor constraintEqualToAnchor:topView.bottomAnchor],
+                [container.leadingAnchor constraintEqualToAnchor:topView.leadingAnchor],
+                [container.trailingAnchor constraintEqualToAnchor:topView.trailingAnchor]
+            ];
+            [NSLayoutConstraint activateConstraints:self.pinConstraints];
         }
         [topView bringSubviewToFront:container];
         [container setNeedsLayout];
         [container layoutIfNeeded];
 
-        AXSLog(@"activate: bg=%@ top=%@ topFrame=%@ appTop=%.0f content=%@ generation=%lu",
+        CGRect reported = CGRectZero;
+        UIWindow *window = container.window;
+        if (window) {
+            reported = [container convertRect:container.bounds
+                            toCoordinateSpace:(window.screen ?: UIScreen.mainScreen).coordinateSpace];
+        }
+        AXSLog(@"activate: bg=%@ top=%@ src=%@ topFrame=%@ win=%@ reported=%@ realTop=%.0f appTop=%.0f container=%@ content=%@ generation=%lu",
                NSStringFromClass(backgroundView.class), NSStringFromClass(topView.class),
-               NSStringFromCGRect(topView.bounds), axs_reachwall_appTop(),
+               source ?: @"none", NSStringFromCGRect(topView.frame),
+               NSStringFromClass(window.class), NSStringFromCGRect(reported),
+               [container axs_reachwall_realTop], axs_reachwall_appTop(),
+               NSStringFromCGRect(container.frame),
                NSStringFromCGRect([container axs_reachwall_contentRect]),
                (unsigned long)self.requestGeneration);
 
@@ -341,10 +404,9 @@ static CGFloat axs_reachwall_appTop(void) {
     UIView *superview = container.superview;
     if (!superview) return;
     @try {
-        CGRect target = superview.bounds;
-        if (!CGRectIsEmpty(target) && !CGRectEqualToRect(container.frame, target)) {
-            container.frame = target;
-        }
+        // The container is pinned with Auto Layout; do not assign its frame
+        // here or the constraints are broken. Reachability reorders its own
+        // subviews during the animation, so also keep ours on top.
         [superview bringSubviewToFront:container];
         [container setNeedsLayout];
         [container layoutIfNeeded];
@@ -369,6 +431,10 @@ static CGFloat axs_reachwall_appTop(void) {
         container.axs_imageView.image = nil;
         container.axs_imageView.hidden = YES;
         container.axs_videoView.hidden = YES;
+        if (self.pinConstraints.count) {
+            [NSLayoutConstraint deactivateConstraints:self.pinConstraints];
+        }
+        self.pinConstraints = nil;
         [container removeFromSuperview];
         AXSLog(@"deactivate");
     } @catch (NSException *exception) {
