@@ -94,11 +94,13 @@ static dispatch_once_t axsWallpaperCacheOnce;
 @property (nonatomic, strong) AVPlayerLooper *playerLooper;
 @property (nonatomic, assign, getter=isActive) BOOL active;
 @property (nonatomic, assign) NSUInteger requestGeneration;
+@property (nonatomic, assign) BOOL suppressReloadOnAttach;
 - (void)axs_reachwall_loadSystemWallpaper;
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path;
 - (void)axs_reachwall_loadVideoFromPath:(NSString *)path;
 - (AxsReachWallWallpaperContainer *)axs_reachwall_ensureContainer;
 - (void)axs_reachwall_preferencesDidChange:(NSNotification *)notification;
+- (UIView *)axs_reachwall_findTopWallpaperViewInView:(UIView *)root;
 @end
 
 @implementation AxsReachWallOverlayController
@@ -215,12 +217,89 @@ static dispatch_once_t axsWallpaperCacheOnce;
         // If setActive fired before the view appeared, content was loaded into
         // the (then detached) container and is already retained. Re-trigger the
         // load so async decoding re-applies to the now-attached container.
-        if (self.isActive) {
+        if (self.isActive && !self.suppressReloadOnAttach) {
             [self axs_reachwall_loadCurrentWallpaper];
         }
     } @catch (__unused NSException *exception) {
         // Never let an exception from a private SpringBoard view escape into
         // SpringBoard: that is what triggers Safe Mode.
+    }
+}
+
+- (UIView *)axs_reachwall_findTopWallpaperViewInView:(UIView *)root {
+    if (![root isKindOfClass:[UIView class]]) return nil;
+    Ivar ivar = class_getInstanceVariable(object_getClass(root), "_topWallpaperEffectView");
+    if (ivar) {
+        id candidate = object_getIvar(root, ivar);
+        if ([candidate isKindOfClass:[UIView class]]) return candidate;
+    }
+    for (UIView *subview in root.subviews) {
+        UIView *found = [self axs_reachwall_findTopWallpaperViewInView:subview];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (void)axs_reachwall_attachToReachabilityWindowIfNeeded {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf axs_reachwall_attachToReachabilityWindowIfNeeded];
+        });
+        return;
+    }
+
+    AxsReachWallWallpaperContainer *container = [self axs_reachwall_ensureContainer];
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        Class reachClass = NSClassFromString(@"SBReachabilityWindow");
+        UIView *topView = nil;
+        UIWindow *reachWindow = nil;
+
+        for (UIWindow *window in app.windows) {
+            BOOL isReach = (reachClass && [window isKindOfClass:reachClass]) ||
+                           [NSStringFromClass(window.class) containsString:@"Reachability"];
+            if (isReach && !reachWindow) reachWindow = window;
+            UIView *found = [self axs_reachwall_findTopWallpaperViewInView:window];
+            if (found && isReach) {
+                topView = found;
+                break;
+            }
+        }
+
+        if (topView) {
+            self.suppressReloadOnAttach = YES;
+            [self axs_reachwall_attachToBackgroundView:topView];
+            self.suppressReloadOnAttach = NO;
+            return;
+        }
+
+        // Last resort: pin the container to the exposed top area of the
+        // reachability window using the reported Y offset. This guarantees the
+        // wallpaper never lands in the lower (app) half.
+        if (!reachWindow || container.superview) return;
+        [container removeFromSuperview];
+        [reachWindow addSubview:container];
+        [reachWindow bringSubviewToFront:container];
+
+        SBReachabilityManager *manager = (SBReachabilityManager *)
+            [NSClassFromString(@"SBReachabilityManager") performSelector:@selector(sharedInstance)];
+        CGFloat offset = 0;
+        if ([manager respondsToSelector:@selector(effectiveReachabilityYOffset)]) {
+            offset = (CGFloat)[manager effectiveReachabilityYOffset];
+        }
+        CGFloat screenHeight = UIScreen.mainScreen.bounds.size.height;
+        if (offset < 80 || offset > screenHeight - 80) offset = screenHeight * 0.4;
+
+        container.translatesAutoresizingMaskIntoConstraints = NO;
+        [NSLayoutConstraint activateConstraints:@[
+            [container.topAnchor constraintEqualToAnchor:reachWindow.topAnchor constant:0.0],
+            [container.leadingAnchor constraintEqualToAnchor:reachWindow.leadingAnchor constant:0.0],
+            [container.trailingAnchor constraintEqualToAnchor:reachWindow.trailingAnchor constant:0.0],
+            [container.heightAnchor constraintEqualToConstant:offset]
+        ]];
+        [container layoutIfNeeded];
+    } @catch (__unused NSException *exception) {
     }
 }
 
@@ -258,6 +337,9 @@ static dispatch_once_t axsWallpaperCacheOnce;
             return;
         }
 
+        // Locate the real upper-half view from the live window hierarchy
+        // instead of relying only on view-controller callbacks.
+        [self axs_reachwall_attachToReachabilityWindowIfNeeded];
         [self axs_reachwall_loadCurrentWallpaper];
     } @catch (__unused NSException *exception) {
         // Keep SpringBoard alive even if a media operation unexpectedly throws.

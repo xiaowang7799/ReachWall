@@ -69,6 +69,29 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
 
 %end
 
+// Attach directly from the background view as well. On some iOS 17 builds the
+// view controller's appearance callback is not the reliable moment to install
+// the wallpaper, which is why the video ended up in the lower (app) area.
+%hook SBReachabilityBackgroundView
+
+- (void)didMoveToWindow {
+    %orig;
+    if (!self.window) return;
+    void (^attach)(void) = ^{
+        @try {
+            [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_attachToBackgroundView:self];
+        } @catch (__unused NSException *exception) {
+        }
+    };
+    if ([NSThread isMainThread]) {
+        attach();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), attach);
+    }
+}
+
+%end
+
 %hook SBReachabilityManager
 
 - (void)_updateReachabilityModeActive:(BOOL)active animated:(BOOL)animated {

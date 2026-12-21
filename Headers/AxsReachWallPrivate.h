@@ -16,6 +16,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface SBReachabilityBackgroundViewController : UIViewController
 @end
 
+// The background view itself. Hooking didMoveToWindow on this class is more
+// reliable than relying only on the view controller's appearance callbacks.
+@interface SBReachabilityBackgroundView : UIView
+@end
+
 // The real wallpaper fetch API on iOS 14/17 is the SBWallpaperServerDelegate
 // callback below (not a two-argument fetch method on SBWallpaperController).
 // Declared here so the hook's block signature type-checks at compile time.
