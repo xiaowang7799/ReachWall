@@ -1,4 +1,5 @@
 #import "AxsReachWallImageCell.h"
+#import "AxsReachWallConfig.h"
 #import <UIKit/UIKit.h>
 
 @interface AxsReachWallImageCell ()
@@ -37,9 +38,20 @@
     self.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     if (self.handler && [self.handler respondsToSelector:@selector(axs_reachwall_wallpaperPathForSpecifier:)]) {
         NSString *path = [self.handler axs_reachwall_wallpaperPathForSpecifier:self.specifier];
-        // Show the file name instead of the full absolute path, which would
-        // be truncated in the narrow detail label.
-        self.detailTextLabel.text = path.length > 0 ? path.lastPathComponent : @"未选择，点击选择图片或视频";
+        // With slideshows the directory doubles as a playlist, so show how
+        // many media files the user has collected instead of a UUID filename.
+        NSString *detail = @"未选择，点击选择图片或视频";
+        if (path.length > 0) {
+            NSUInteger count = 0;
+            NSString *directory = path.stringByDeletingLastPathComponent;
+            for (NSString *fileName in [[NSFileManager defaultManager]
+                                        contentsOfDirectoryAtPath:directory error:NULL]) {
+                if (axs_reachwall_mediaTypeForPath(fileName) != AxsReachWallMediaTypeNone) count += 1;
+            }
+            detail = count > 1 ? [NSString stringWithFormat:@"已选 %lu 个媒体", (unsigned long)count]
+                               : path.lastPathComponent;
+        }
+        self.detailTextLabel.text = detail;
     } else {
         id detail = [self.specifier propertyForKey:@"detail"];
         NSString *detailText = ([detail isKindOfClass:[NSString class]]) ? detail : nil;

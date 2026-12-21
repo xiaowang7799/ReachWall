@@ -63,6 +63,25 @@ static void axs_reachwall_preferencesDidChange(CFNotificationCenterRef center, v
     return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : YES;
 }
 
+- (BOOL)axs_reachwall_boolForKey:(NSString *)key defaultValue:(BOOL)defaultValue {
+    id value = [self axs_reachwall_valueForKey:key defaultValue:@(defaultValue)];
+    if ([value isKindOfClass:[NSNumber class]]) return [value boolValue];
+    if ([value isKindOfClass:[NSString class]]) return [value boolValue];
+    return defaultValue;
+}
+
+- (double)axs_reachwall_doubleForKey:(NSString *)key defaultValue:(double)defaultValue {
+    id value = [self axs_reachwall_valueForKey:key defaultValue:@(defaultValue)];
+    if ([value isKindOfClass:[NSNumber class]]) return [value doubleValue];
+    if ([value isKindOfClass:[NSString class]]) return [value doubleValue];
+    return defaultValue;
+}
+
+- (NSString *)axs_reachwall_stringForKey:(NSString *)key defaultValue:(NSString *)defaultValue {
+    id value = [self axs_reachwall_valueForKey:key defaultValue:defaultValue];
+    return [value isKindOfClass:[NSString class]] ? value : (defaultValue ?: @"");
+}
+
 - (NSString *)axs_reachwall_customWallpaperPathValue {
     id value = [self axs_reachwall_valueForKey:@"customWallpaperPath" defaultValue:nil];
     if ([value isKindOfClass:[NSString class]]) {

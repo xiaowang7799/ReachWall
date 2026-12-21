@@ -33,6 +33,11 @@ static inline AxsReachWallMediaType axs_reachwall_mediaTypeForPath(NSString *pat
 - (BOOL)axs_reachwall_isVideoMuted;
 - (NSString *)axs_reachwall_customWallpaperPathValue;
 - (AxsReachWallMediaType)axs_reachwall_customWallpaperMediaType;
+// Typed convenience accessors for the extra feature switches. Keeping these
+// generic means adding a new setting only requires a plist entry.
+- (BOOL)axs_reachwall_boolForKey:(NSString *)key defaultValue:(BOOL)defaultValue;
+- (double)axs_reachwall_doubleForKey:(NSString *)key defaultValue:(double)defaultValue;
+- (NSString *)axs_reachwall_stringForKey:(NSString *)key defaultValue:(NSString *)defaultValue;
 - (id)axs_reachwall_valueForKey:(NSString *)key defaultValue:(id)defaultValue;
 - (void)axs_reachwall_reload;
 @end

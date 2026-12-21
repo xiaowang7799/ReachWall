@@ -16,9 +16,11 @@
             <key>defaults</key><string>com.axs.reachwall</string>
             <key>default</key><true/>
         </dict>
+
         <dict>
             <key>cell</key><string>PSGroupCell</string>
             <key>label</key><string>壁纸设置</string>
+            <key>footerText</key><string>可连续选择多个图片或视频，开启自动轮播后依次播放。</string>
         </dict>
         <dict>
             <key>cell</key><string>PSTitleValueCell</string>
@@ -34,6 +36,155 @@
             <key>key</key><string>videoMuted</string>
             <key>defaults</key><string>com.axs.reachwall</string>
             <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>适应屏幕（不裁剪）</string>
+            <key>key</key><string>wallpaperFit</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>自动轮播</string>
+            <key>key</key><string>slideshowEnabled</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSliderCell</string>
+            <key>label</key><string>轮播间隔（秒）</string>
+            <key>key</key><string>slideshowInterval</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><real>10</real>
+            <key>min</key><real>3</real>
+            <key>max</key><real>60</real>
+            <key>isContinuous</key><false/>
+            <key>showValue</key><true/>
+        </dict>
+
+        <dict>
+            <key>cell</key><string>PSGroupCell</string>
+            <key>label</key><string>壁纸效果</string>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSliderCell</string>
+            <key>label</key><string>模糊强度</string>
+            <key>key</key><string>effectBlur</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><real>0</real>
+            <key>min</key><real>0</real>
+            <key>max</key><real>1</real>
+            <key>isContinuous</key><false/>
+            <key>showValue</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSliderCell</string>
+            <key>label</key><string>暗化程度</string>
+            <key>key</key><string>effectDim</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><real>0</real>
+            <key>min</key><real>0</real>
+            <key>max</key><real>0.8</real>
+            <key>isContinuous</key><false/>
+            <key>showValue</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>上下暗角</string>
+            <key>key</key><string>effectVignette</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
+
+        <dict>
+            <key>cell</key><string>PSGroupCell</string>
+            <key>label</key><string>信息叠加条</string>
+            <key>footerText</key><string>在壁纸上方显示电量、实时网速、时间与自定义文字。</string>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>显示信息条</string>
+            <key>key</key><string>showInfoBar</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>电量与充电状态</string>
+            <key>key</key><string>infoBattery</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>实时网速</string>
+            <key>key</key><string>infoNetwork</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>时间</string>
+            <key>key</key><string>infoClock</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>信息条置顶</string>
+            <key>key</key><string>infoAtTop</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSEditTextCell</string>
+            <key>label</key><string>自定义文字</string>
+            <key>key</key><string>infoCustomText</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><string></string>
+            <key>placeholder</key><string>留空则不显示</string>
+        </dict>
+
+        <dict>
+            <key>cell</key><string>PSGroupCell</string>
+            <key>label</key><string>音乐与交互</string>
+            <key>footerText</key><string>交互类开关需配合触摸穿透，在后续版本逐步开放。</string>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>显示音乐信息</string>
+            <key>key</key><string>showMusicBar</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>点击暂停视频</string>
+            <key>key</key><string>tapToPause</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>双击切换壁纸</string>
+            <key>key</key><string>doubleTapToNext</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>上下滑调亮度</string>
+            <key>key</key><string>slideForBrightness</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>显示快捷入口</string>
+            <key>key</key><string>showQuickLaunch</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
         </dict>
 
     </array>

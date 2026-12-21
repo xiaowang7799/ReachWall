@@ -129,8 +129,11 @@
         return;
     }
 
-    // Keep the original extension so SpringBoard can decode/play the media.
-    NSString *savedName = [NSString stringWithFormat:@"wallpaper.%@", ext];
+    // Give every selection a unique name and keep the previously picked media
+    // in the same directory. The slideshow walks this directory in order, so
+    // users can build a playlist simply by picking files repeatedly.
+    NSString *savedName = [NSString stringWithFormat:@"wallpaper_%@.%@",
+                           [NSUUID UUID].UUIDString, ext];
     NSString *destinationPath = axs_reachwall_customWallpaperPathForName(savedName);
     NSString *destinationDirectory = [destinationPath stringByDeletingLastPathComponent];
     NSFileManager *manager = [NSFileManager defaultManager];
@@ -140,14 +143,6 @@
         if (authorized) [url stopAccessingSecurityScopedResource];
         [self axs_reachwall_showAlertWithTitle:@"保存失败" message:error.localizedDescription ?: @"无法创建壁纸保存目录。"];
         return;
-    }
-
-    // Remove any previously selected media (image or video) so a stale file
-    // with a different extension cannot be picked up accidentally.
-    id stored = axs_reachwall_readPreferences()[@"customWallpaperPath"];
-    NSString *oldPath = [stored isKindOfClass:[NSString class]] ? stored : nil;
-    if (oldPath.length > 0 && ![oldPath isEqualToString:destinationPath]) {
-        [manager removeItemAtPath:oldPath error:NULL];
     }
 
     if (![mediaData writeToFile:destinationPath options:NSDataWritingAtomic error:&error]) {
@@ -189,6 +184,14 @@
         return;
     }
     if (current.length > 0) [manager removeItemAtPath:current error:NULL];
+    // "Use system wallpaper" clears the whole playlist, not just the current
+    // entry, otherwise a later slideshow would resurrect the old media.
+    NSString *mediaDirectory = axs_reachwall_customWallpaperDirectory();
+    for (NSString *fileName in [manager contentsOfDirectoryAtPath:mediaDirectory error:NULL]) {
+        if (axs_reachwall_mediaTypeForPath(fileName) != AxsReachWallMediaTypeNone) {
+            [manager removeItemAtPath:[mediaDirectory stringByAppendingPathComponent:fileName] error:NULL];
+        }
+    }
     // Also clean up the legacy fixed-name file from older versions.
     [manager removeItemAtPath:axs_reachwall_legacyWallpaperPath() error:NULL];
     [self reloadSpecifiers];

@@ -4,6 +4,9 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <AVFoundation/AVFoundation.h>
+#import <dlfcn.h>
+#import <ifaddrs.h>
+#import <net/if.h>
 
 #import "AxsReachWallConfig.h"
 #import "AxsReachWallPreferences.h"
@@ -73,6 +76,47 @@ static CGFloat axs_reachwall_appTop(void) {
     return (CGFloat)offset;
 }
 
+#pragma mark - Network speed
+
+static uint64_t axs_reachwall_networkBytes(void) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0 || !list) return 0;
+    uint64_t total = 0;
+    for (struct ifaddrs *cursor = list; cursor; cursor = cursor->ifa_next) {
+        if (cursor->ifa_addr && cursor->ifa_addr->sa_family == AF_LINK && cursor->ifa_data) {
+            struct if_data *data = (struct if_data *)cursor->ifa_data;
+            total += (uint64_t)data->ifi_ibytes + (uint64_t)data->ifi_obytes;
+        }
+    }
+    freeifaddrs(list);
+    return total;
+}
+
+static NSString *axs_reachwall_formatSpeed(uint64_t bytes) {
+    double value = (double)bytes;
+    if (value < 1024.0) return [NSString stringWithFormat:@"%.0f B/s", value];
+    value /= 1024.0;
+    if (value < 1024.0) return [NSString stringWithFormat:@"%.1f KB/s", value];
+    value /= 1024.0;
+    return [NSString stringWithFormat:@"%.1f MB/s", value];
+}
+
+#pragma mark - MediaRemote (display only)
+
+typedef void (*AXSMRGetNowPlayingInfo)(dispatch_queue_t, void (^)(CFDictionaryRef));
+static AXSMRGetNowPlayingInfo axs_reachwall_mrGetInfo(void) {
+    static AXSMRGetNowPlayingInfo function = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",
+                              RTLD_NOW);
+        if (handle) {
+            function = (AXSMRGetNowPlayingInfo)dlsym(handle, "MRMediaRemoteGetNowPlayingInfo");
+        }
+    });
+    return function;
+}
+
 #pragma mark - Wallpaper container
 
 // Pinned to _topWallpaperEffectView. Reachability translates its whole window
@@ -82,9 +126,35 @@ static CGFloat axs_reachwall_appTop(void) {
 @property (nonatomic, strong) CAGradientLayer *axs_gradientLayer;
 @property (nonatomic, strong) UIImageView *axs_imageView;
 @property (nonatomic, strong) UIView *axs_videoView;
-- (CGRect)axs_reachwall_contentRect;
+// Effects, above the media but below the text overlays.
+@property (nonatomic, strong) UIVisualEffectView *axs_blurView;
+@property (nonatomic, strong) UIView *axs_dimView;
+@property (nonatomic, strong) CAGradientLayer *axs_vignetteLayer;
+// Overlays.
+@property (nonatomic, strong) UIView *axs_infoBar;
+@property (nonatomic, strong) UILabel *axs_infoLabel;
+@property (nonatomic, strong) UIView *axs_musicBar;
+@property (nonatomic, strong) UIImageView *axs_artworkView;
+@property (nonatomic, strong) UILabel *axs_musicTitleLabel;
+@property (nonatomic, strong) UILabel *axs_musicArtistLabel;
+- (CGRect)axs_reachwall_contentRect;   // media strip, extends past the seam
+- (CGRect)axs_reachwall_visibleRect;   // on-screen strip, for the overlays
 - (CGFloat)axs_reachwall_realTop;
+- (void)axs_reachwall_applyConfiguration;
+- (void)axs_reachwall_updateInfoBar;
+- (void)axs_reachwall_updateMusic:(nullable NSDictionary *)info;
 @end
+
+static UIView *axs_reachwall_barBackground(void) {
+    UIView *view = [[UIView alloc] initWithFrame:CGRectZero];
+    view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.34];
+    view.layer.cornerRadius = 10.0;
+    view.clipsToBounds = YES;
+    view.userInteractionEnabled = NO;
+    view.accessibilityElementsHidden = YES;
+    [view setIsAccessibilityElement:NO];
+    return view;
+}
 
 @implementation AxsReachWallWallpaperContainer
 
@@ -96,13 +166,9 @@ static CGFloat axs_reachwall_appTop(void) {
         [self setIsAccessibilityElement:NO];
         // Do NOT clip here. Reachability translates the whole window down by
         // appTop without UIKit reporting it, so the visible top strip lives at
-        // NEGATIVE y in this container's coordinates. Clipping to bounds would
-        // cut exactly the part we need to show. The content layers below clip
-        // themselves to the measured strip instead.
+        // NEGATIVE y in this container's coordinates.
         self.clipsToBounds = NO;
 
-        // Gradient fallback: a soft blue tone reminiscent of a default
-        // wallpaper. Always beneath the image/video layers.
         CAGradientLayer *gradient = [CAGradientLayer layer];
         gradient.colors = @[
             (id)[UIColor colorWithRed:0.36 green:0.64 blue:0.96 alpha:1.0].CGColor,
@@ -117,42 +183,97 @@ static CGFloat axs_reachwall_appTop(void) {
         imageView.contentMode = UIViewContentModeScaleAspectFill;
         imageView.clipsToBounds = YES;
         imageView.userInteractionEnabled = NO;
-        imageView.accessibilityElementsHidden = YES;
-        [imageView setIsAccessibilityElement:NO];
         imageView.hidden = YES;
         [self addSubview:imageView];
         self.axs_imageView = imageView;
 
         UIView *videoView = [[UIView alloc] initWithFrame:CGRectZero];
         videoView.userInteractionEnabled = NO;
-        videoView.accessibilityElementsHidden = YES;
-        [videoView setIsAccessibilityElement:NO];
         videoView.hidden = YES;
         videoView.clipsToBounds = YES;
         [self addSubview:videoView];
         self.axs_videoView = videoView;
+
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+            initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+        blur.userInteractionEnabled = NO;
+        blur.alpha = 0.0;
+        [self addSubview:blur];
+        self.axs_blurView = blur;
+
+        UIView *dim = [[UIView alloc] initWithFrame:CGRectZero];
+        dim.backgroundColor = UIColor.blackColor;
+        dim.userInteractionEnabled = NO;
+        dim.alpha = 0.0;
+        [self addSubview:dim];
+        self.axs_dimView = dim;
+
+        CAGradientLayer *vignette = [CAGradientLayer layer];
+        vignette.colors = @[
+            (id)[UIColor colorWithWhite:0.0 alpha:0.42].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.42].CGColor
+        ];
+        vignette.locations = @[@0.0, @0.22, @0.78, @1.0];
+        vignette.startPoint = CGPointMake(0.5, 0.0);
+        vignette.endPoint = CGPointMake(0.5, 1.0);
+        vignette.opacity = 0.0;
+        [self.layer addSublayer:vignette];
+        self.axs_vignetteLayer = vignette;
+
+        UIView *infoBar = axs_reachwall_barBackground();
+        UILabel *infoLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        infoLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+        infoLabel.textColor = UIColor.whiteColor;
+        infoLabel.textAlignment = NSTextAlignmentCenter;
+        infoLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        infoLabel.userInteractionEnabled = NO;
+        [infoBar addSubview:infoLabel];
+        [self addSubview:infoBar];
+        self.axs_infoBar = infoBar;
+        self.axs_infoLabel = infoLabel;
+
+        UIView *musicBar = axs_reachwall_barBackground();
+        UIImageView *artwork = [[UIImageView alloc] initWithFrame:CGRectZero];
+        artwork.contentMode = UIViewContentModeScaleAspectFill;
+        artwork.clipsToBounds = YES;
+        artwork.layer.cornerRadius = 5.0;
+        artwork.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+        artwork.userInteractionEnabled = NO;
+        [musicBar addSubview:artwork];
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectZero];
+        title.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        title.textColor = UIColor.whiteColor;
+        title.lineBreakMode = NSLineBreakByTruncatingTail;
+        title.userInteractionEnabled = NO;
+        [musicBar addSubview:title];
+        UILabel *artist = [[UILabel alloc] initWithFrame:CGRectZero];
+        artist.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+        artist.textColor = [UIColor colorWithWhite:1.0 alpha:0.72];
+        artist.lineBreakMode = NSLineBreakByTruncatingTail;
+        artist.userInteractionEnabled = NO;
+        [musicBar addSubview:artist];
+        [self addSubview:musicBar];
+        self.axs_musicBar = musicBar;
+        self.axs_artworkView = artwork;
+        self.axs_musicTitleLabel = title;
+        self.axs_musicArtistLabel = artist;
     }
     return self;
 }
 
 // Verified against MusicStuff/SpringBoard/MSReach.m (ReachPlayer-style tweak):
 // Reachability moves the whole window down by the app's offset in a way UIKit's
-// coordinate conversions do NOT see. The real on-screen top of a view pinned
-// into that window is therefore `reported.origin.y + appTop` whenever UIKit
-// still reports the untranslated geometry.
+// coordinate conversions do NOT see.
 - (CGFloat)axs_reachwall_realTop {
     CGFloat appTop = axs_reachwall_appTop();
     CGFloat screenHeight = UIScreen.mainScreen.bounds.size.height;
     UIWindow *window = self.window;
-    if (!window) return appTop;  // no window info yet: assume the hidden move
+    if (!window) return appTop;
 
     id<UICoordinateSpace> space = (window.screen ?: UIScreen.mainScreen).coordinateSpace;
     CGRect reported = [self convertRect:self.bounds toCoordinateSpace:space];
-    // "unmoved" covers both shapes seen in the wild:
-    //  • iOS 16: UIKit reports the effect view as a short top strip (~78 pt).
-    //  • iOS 17.3.1: UIKit reports a full-screen view (the window translation
-    //    is applied below UIKit, so bounds stay 430x932).
-    // In both cases the whole window has really been pushed down by appTop.
     BOOL unmoved = CGRectGetMaxY(reported) < appTop - 100 ||
                    reported.size.height >= screenHeight - 100;
     CGFloat realTop = reported.origin.y + (unmoved ? appTop : 0.0);
@@ -160,34 +281,165 @@ static CGFloat axs_reachwall_appTop(void) {
     return realTop;
 }
 
-- (CGRect)axs_reachwall_contentRect {
+- (CGRect)axs_reachwall_visibleRect {
     CGRect bounds = self.bounds;
     CGFloat width = bounds.size.width;
     if (width < 10) return bounds;
-
     CGFloat appTop = axs_reachwall_appTop();
-    CGFloat realTop = [self axs_reachwall_realTop];
-    // The visible strip on screen is [0, appTop]. In this view's own
-    // coordinates that is [-realTop, -realTop + appTop]. The overlap adds a
-    // little extra below the seam to hide the system's black background.
-    CGFloat y = -realTop;
-    CGFloat h = appTop + AxsReachWallSeamOverlap;
-    if (!isfinite(y) || !isfinite(h) || h < 80) return bounds;
-    return CGRectMake(0.0, y, width, h);
+    CGFloat y = -[self axs_reachwall_realTop];
+    if (!isfinite(y) || appTop < 80) return bounds;
+    return CGRectMake(0.0, y, width, appTop);
+}
+
+- (CGRect)axs_reachwall_contentRect {
+    CGRect visible = [self axs_reachwall_visibleRect];
+    if (CGRectIsEmpty(visible)) return visible;
+    visible.size.height += AxsReachWallSeamOverlap;
+    return visible;
+}
+
+- (void)axs_reachwall_layoutOverlays:(CGRect)visible {
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    BOOL atTop = [config axs_reachwall_boolForKey:@"infoAtTop" defaultValue:YES];
+    CGFloat width = visible.size.width;
+    CGFloat margin = 12.0;
+    CGFloat barWidth = MIN(width - margin * 2, 300.0);
+    CGFloat barX = visible.origin.x + (width - barWidth) / 2.0;
+
+    CGRect infoFrame = CGRectZero;
+    if (!self.axs_infoBar.hidden) {
+        CGFloat h = 26.0;
+        CGFloat y = atTop ? visible.origin.y + 10.0
+                          : CGRectGetMaxY(visible) - h - 10.0;
+        infoFrame = CGRectMake(barX, y, barWidth, h);
+    }
+    self.axs_infoBar.frame = infoFrame;
+    self.axs_infoLabel.frame = CGRectMake(8.0, 0.0, barWidth - 16.0, 26.0);
+
+    CGRect musicFrame = CGRectZero;
+    if (!self.axs_musicBar.hidden) {
+        CGFloat h = 44.0;
+        CGFloat y = atTop ? CGRectGetMaxY(visible) - h - 10.0
+                          : visible.origin.y + 10.0;
+        musicFrame = CGRectMake(barX, y, barWidth, h);
+    }
+    self.axs_musicBar.frame = musicFrame;
+    if (!CGRectIsEmpty(musicFrame)) {
+        self.axs_artworkView.frame = CGRectMake(6.0, 6.0, 32.0, 32.0);
+        CGFloat textX = 46.0;
+        CGFloat textW = barWidth - textX - 8.0;
+        self.axs_musicTitleLabel.frame = CGRectMake(textX, 5.0, textW, 18.0);
+        self.axs_musicArtistLabel.frame = CGRectMake(textX, 23.0, textW, 15.0);
+    }
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect content = [self axs_reachwall_contentRect];
+    CGRect visible = [self axs_reachwall_visibleRect];
     self.axs_gradientLayer.frame = content;
     self.axs_imageView.frame = content;
     self.axs_videoView.frame = content;
-    // AVPlayerLayer is a sublayer of videoView, not a subview.
+    self.axs_blurView.frame = content;
+    self.axs_dimView.frame = content;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.axs_vignetteLayer.frame = content;
+    [CATransaction commit];
     for (CALayer *layer in self.axs_videoView.layer.sublayers) {
         if ([layer isKindOfClass:[AVPlayerLayer class]]) {
             layer.frame = self.axs_videoView.bounds;
         }
     }
+    [self axs_reachwall_layoutOverlays:visible];
+}
+
+- (void)axs_reachwall_applyConfiguration {
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    BOOL fit = [config axs_reachwall_boolForKey:@"wallpaperFit" defaultValue:NO];
+    UIViewContentMode mode = fit ? UIViewContentModeScaleAspectFit
+                                 : UIViewContentModeScaleAspectFill;
+    self.axs_imageView.contentMode = mode;
+    for (CALayer *layer in self.axs_videoView.layer.sublayers) {
+        if ([layer isKindOfClass:[AVPlayerLayer class]]) {
+            ((AVPlayerLayer *)layer).videoGravity = fit ? AVLayerVideoGravityResizeAspect
+                                                        : AVLayerVideoGravityResizeAspectFill;
+        }
+    }
+
+    CGFloat blur = (CGFloat)[config axs_reachwall_doubleForKey:@"effectBlur" defaultValue:0.0];
+    blur = MIN(MAX(blur, 0.0), 1.0);
+    self.axs_blurView.alpha = blur;
+    self.axs_blurView.hidden = blur < 0.01;
+
+    CGFloat dim = (CGFloat)[config axs_reachwall_doubleForKey:@"effectDim" defaultValue:0.0];
+    dim = MIN(MAX(dim, 0.0), 0.8);
+    self.axs_dimView.alpha = dim;
+    self.axs_dimView.hidden = dim < 0.01;
+
+    BOOL vignetteOn = [config axs_reachwall_boolForKey:@"effectVignette" defaultValue:NO];
+    self.axs_vignetteLayer.opacity = vignetteOn ? 1.0 : 0.0;
+
+    BOOL showInfo = [config axs_reachwall_boolForKey:@"showInfoBar" defaultValue:YES];
+    self.axs_infoBar.hidden = !showInfo;
+    BOOL showMusic = [config axs_reachwall_boolForKey:@"showMusicBar" defaultValue:YES];
+    self.axs_musicBar.hidden = !showMusic || self.axs_musicTitleLabel.text.length == 0;
+
+    [self axs_reachwall_updateInfoBar];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+}
+
+- (void)axs_reachwall_updateInfoBar {
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+
+    if ([config axs_reachwall_boolForKey:@"infoClock" defaultValue:NO]) {
+        NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+        formatter.dateFormat = @"HH:mm";
+        [parts addObject:[formatter stringFromDate:[NSDate date]] ?: @""];
+    }
+    if ([config axs_reachwall_boolForKey:@"infoBattery" defaultValue:YES]) {
+        UIDevice *device = [UIDevice currentDevice];
+        if (!device.batteryMonitoringEnabled) device.batteryMonitoringEnabled = YES;
+        CGFloat level = device.batteryLevel;
+        if (level >= 0) {
+            NSString *text = [NSString stringWithFormat:@"电量 %.0f%%", level * 100.0];
+            UIDeviceBatteryState state = device.batteryState;
+            if (state == UIDeviceBatteryStateCharging) text = [text stringByAppendingString:@" 充电中"];
+            else if (state == UIDeviceBatteryStateFull) text = [text stringByAppendingString:@" 已充满"];
+            [parts addObject:text];
+        }
+    }
+    if ([config axs_reachwall_boolForKey:@"infoNetwork" defaultValue:YES]) {
+        NSString *speed = self.axs_infoLabel.accessibilityHint;
+        if (speed.length > 0) [parts addObject:speed];
+    }
+    NSString *custom = [config axs_reachwall_stringForKey:@"infoCustomText" defaultValue:@""];
+    if (custom.length > 0) [parts addObject:custom];
+
+    self.axs_infoLabel.text = [parts componentsJoinedByString:@"  ·  "];
+    self.axs_infoBar.hidden = !([config axs_reachwall_boolForKey:@"showInfoBar" defaultValue:YES]
+                                && parts.count > 0);
+}
+
+- (void)axs_reachwall_updateMusic:(nullable NSDictionary *)info {
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    NSString *title = info[@"kMRMediaRemoteNowPlayingInfoTitle"];
+    NSString *artist = info[@"kMRMediaRemoteNowPlayingInfoArtist"];
+    if (![title isKindOfClass:[NSString class]]) title = nil;
+    if (![artist isKindOfClass:[NSString class]]) artist = nil;
+
+    id artworkData = info[@"kMRMediaRemoteNowPlayingInfoArtworkData"];
+    UIImage *art = nil;
+    if ([artworkData isKindOfClass:[NSData class]]) art = [UIImage imageWithData:artworkData];
+    self.axs_artworkView.image = art;
+    self.axs_musicTitleLabel.text = title.length > 0 ? title : @"未在播放";
+    self.axs_musicArtistLabel.text = artist ?: @"";
+    self.axs_musicBar.hidden = ![config axs_reachwall_boolForKey:@"showMusicBar" defaultValue:YES]
+                               || title.length == 0;
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
 }
 
 @end
@@ -219,6 +471,11 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 @property (nonatomic, strong) AVPlayerLooper *playerLooper;
 @property (nonatomic, assign, getter=isActive) BOOL active;
 @property (nonatomic, assign) NSUInteger requestGeneration;
+@property (nonatomic, strong) NSTimer *refreshTimer;
+@property (nonatomic, assign) NSUInteger refreshTick;
+@property (nonatomic, assign) uint64_t lastNetworkBytes;
+@property (nonatomic, assign) NSUInteger playlistIndex;
+@property (nonatomic, strong) NSDate *lastSlideshowSwitch;
 - (void)axs_reachwall_loadSystemWallpaper;
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path;
 - (void)axs_reachwall_loadVideoFromPath:(NSString *)path;
@@ -230,6 +487,12 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 - (void)axs_reachwall_showImage:(nullable UIImage *)image;
 - (void)axs_reachwall_loadCurrentWallpaper;
 - (void)axs_reachwall_stopVideo;
+- (NSString *)axs_reachwall_currentMediaPath;
+- (NSArray<NSString *> *)axs_reachwall_playlist;
+- (void)axs_reachwall_startTimers;
+- (void)axs_reachwall_stopTimers;
+- (void)axs_reachwall_tick;
+- (void)axs_reachwall_refreshMusic;
 @end
 
 @implementation AxsReachWallOverlayController
@@ -298,11 +561,15 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         return;
     }
     self.player.muted = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_isVideoMuted];
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    if (!container) return;
+    [container axs_reachwall_applyConfiguration];
+    if (self.isActive) [self axs_reachwall_loadCurrentWallpaper];
+    [self axs_reachwall_refreshMusic];
 }
 
 // _topWallpaperEffectView is the SBWallpaperEffectView iOS uses for the
-// exposed upper area. MusicStuff/MSReach.m uses exactly this ivar and nothing
-// else; a fallback is kept only so the tweak stays functional if it moves.
+// exposed upper area. MusicStuff/MSReach.m uses exactly this ivar.
 - (UIView *)axs_reachwall_topEffectViewIn:(UIView *)backgroundView
                                     source:(NSString * _Nullable * _Nullable)source {
     if (source) *source = @"fallback:bg";
@@ -360,9 +627,8 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         self.active = YES;
         if (!alreadyShowing) self.requestGeneration += 1;
 
-        // Pin with Auto Layout to the effect view's edges, exactly as the
-        // verified ReachPlayer-style tweak does. Setting a frame by hand loses
-        // against Reachability's own layout/transform passes.
+        // Pin with Auto Layout to the effect view's edges, as the verified
+        // ReachPlayer-style tweak does.
         if (container.superview != topView) {
             if (self.pinConstraints.count) {
                 [NSLayoutConstraint deactivateConstraints:self.pinConstraints];
@@ -380,6 +646,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
             [NSLayoutConstraint activateConstraints:self.pinConstraints];
         }
         [topView bringSubviewToFront:container];
+        [container axs_reachwall_applyConfiguration];
         [container setNeedsLayout];
         [container layoutIfNeeded];
 
@@ -400,6 +667,8 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 
         if (!alreadyShowing) {
             [self axs_reachwall_loadCurrentWallpaper];
+            [self axs_reachwall_startTimers];
+            [self axs_reachwall_refreshMusic];
         }
     } @catch (NSException *exception) {
         AXSLog(@"activate exception: %@ %@", exception.name, exception.reason);
@@ -412,9 +681,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     UIView *superview = container.superview;
     if (!superview) return;
     @try {
-        // The container is pinned with Auto Layout; do not assign its frame
-        // here or the constraints are broken. Reachability reorders its own
-        // subviews during the animation, so also keep ours on top.
+        // The container is pinned with Auto Layout; do not assign its frame.
         [superview bringSubviewToFront:container];
         [container setNeedsLayout];
         [container layoutIfNeeded];
@@ -434,6 +701,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     @try {
         self.active = NO;
         self.requestGeneration += 1;
+        [self axs_reachwall_stopTimers];
         [self axs_reachwall_stopVideo];
         AxsReachWallWallpaperContainer *container = _wallpaperContainer;
         container.axs_imageView.image = nil;
@@ -458,18 +726,106 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     self.player = nil;
 }
 
+#pragma mark - Timers, info bar and music
+
+- (void)axs_reachwall_startTimers {
+    [self axs_reachwall_stopTimers];
+    self.refreshTick = 0;
+    self.lastNetworkBytes = axs_reachwall_networkBytes();
+    self.lastSlideshowSwitch = [NSDate date];
+    __weak typeof(self) weakSelf = self;
+    self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES
+                                                        block:^(NSTimer *timer) {
+        [weakSelf axs_reachwall_tick];
+    }];
+}
+
+- (void)axs_reachwall_stopTimers {
+    [self.refreshTimer invalidate];
+    self.refreshTimer = nil;
+}
+
+- (void)axs_reachwall_tick {
+    if (!self.isActive) return;
+    self.refreshTick += 1;
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+
+    uint64_t bytes = axs_reachwall_networkBytes();
+    uint64_t previous = self.lastNetworkBytes;
+    self.lastNetworkBytes = bytes;
+    if ([container respondsToSelector:@selector(axs_reachwall_updateInfoBar)]) {
+        // Stash the formatted speed where the container can read it without
+        // adding a second data path.
+        container.axs_infoLabel.accessibilityHint = bytes > previous
+            ? axs_reachwall_formatSpeed(bytes - previous) : @"0 B/s";
+        [container axs_reachwall_updateInfoBar];
+    }
+
+    if (self.refreshTick % 2 == 0) [self axs_reachwall_refreshMusic];
+
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    if (![config axs_reachwall_boolForKey:@"slideshowEnabled" defaultValue:NO]) return;
+    double interval = [config axs_reachwall_doubleForKey:@"slideshowInterval" defaultValue:10.0];
+    if (interval < 3.0 || interval > 60.0) interval = 10.0;
+    NSDate *last = self.lastSlideshowSwitch ?: [NSDate date];
+    if ([[NSDate date] timeIntervalSinceDate:last] < interval) return;
+    if ([self axs_reachwall_playlist].count < 2) return;
+    self.lastSlideshowSwitch = [NSDate date];
+    self.playlistIndex += 1;
+    [self axs_reachwall_loadCurrentWallpaper];
+}
+
+- (void)axs_reachwall_refreshMusic {
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    if (!container || ![[AxsReachWallConfig axs_reachwall_shared]
+                        axs_reachwall_boolForKey:@"showMusicBar" defaultValue:YES]) return;
+    AXSMRGetNowPlayingInfo function = axs_reachwall_mrGetInfo();
+    if (!function) return;
+    __weak typeof(self) weakSelf = self;
+    @try {
+        function(dispatch_get_main_queue(), ^(CFDictionaryRef raw) {
+            AxsReachWallOverlayController *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.isActive) return;
+            NSDictionary *info = raw ? (__bridge NSDictionary *)raw : nil;
+            [strongSelf.wallpaperContainer axs_reachwall_updateMusic:info];
+        });
+    } @catch (__unused NSException *exception) {
+    }
+}
+
 #pragma mark - Wallpaper loading
 
-- (void)axs_reachwall_loadCurrentWallpaper {
+- (NSArray<NSString *> *)axs_reachwall_playlist {
+    NSString *directory = axs_reachwall_customWallpaperDirectory();
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSString *fileName in [[NSFileManager defaultManager]
+                                contentsOfDirectoryAtPath:directory error:NULL]) {
+        if (axs_reachwall_mediaTypeForPath(fileName) == AxsReachWallMediaTypeNone) continue;
+        [paths addObject:[directory stringByAppendingPathComponent:fileName]];
+    }
+    [paths sortUsingSelector:@selector(compare:)];
+    return paths;
+}
+
+- (NSString *)axs_reachwall_currentMediaPath {
     AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
-    NSString *customPath = [config axs_reachwall_customWallpaperPathValue];
-    if (customPath.length > 0) {
-        AxsReachWallMediaType type = [config axs_reachwall_customWallpaperMediaType];
-        AXSLog(@"load media type=%lu path=%@", (unsigned long)type, customPath.lastPathComponent);
+    NSString *custom = [config axs_reachwall_customWallpaperPathValue];
+    if (custom.length == 0) return nil;
+    if (![config axs_reachwall_boolForKey:@"slideshowEnabled" defaultValue:NO]) return custom;
+    NSArray<NSString *> *playlist = [self axs_reachwall_playlist];
+    if (playlist.count == 0) return custom;
+    return playlist[self.playlistIndex % playlist.count];
+}
+
+- (void)axs_reachwall_loadCurrentWallpaper {
+    NSString *path = [self axs_reachwall_currentMediaPath];
+    if (path.length > 0) {
+        AxsReachWallMediaType type = axs_reachwall_mediaTypeForPath(path);
+        AXSLog(@"load media type=%lu path=%@", (unsigned long)type, path.lastPathComponent);
         if (type == AxsReachWallMediaTypeVideo) {
-            [self axs_reachwall_loadVideoFromPath:customPath];
+            [self axs_reachwall_loadVideoFromPath:path];
         } else {
-            [self axs_reachwall_loadImageFromPath:customPath];
+            [self axs_reachwall_loadImageFromPath:path];
         }
         return;
     }
@@ -477,9 +833,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     [self axs_reachwall_loadSystemWallpaper];
 }
 
-// Try to read the live wallpaper image directly from the wallpaper view. The
-// delegate callback is not guaranteed to have fired (e.g. right after a
-// respring), so this is a second source. All calls are runtime-guarded.
+// Try to read the live wallpaper image directly from the wallpaper view.
 - (nullable UIImage *)axs_reachwall_liveSystemWallpaperImage {
     id controller = [objc_getClass("SBWallpaperController")
                      performSelector:@selector(sharedInstance)];
@@ -504,8 +858,6 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 - (void)axs_reachwall_loadSystemWallpaper {
     NSData *data = [self axs_reachwall_cachedWallpaperDataForVariant:AxsReachWallHomeScreenWallpaperVariant];
     if (data.length == 0) {
-        // Cache miss: try the live wallpaper view on this (main) thread. The
-        // image is already decoded, so this is cheap and UIKit-safe.
         [self axs_reachwall_showImage:[self axs_reachwall_liveSystemWallpaperImage]];
         return;
     }
@@ -564,9 +916,8 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
         AVQueuePlayer *player = [[AVQueuePlayer alloc] init];
         AVPlayerLooper *looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:item];
-        // Wallpaper videos are silent by default, but the user can turn this
-        // off in the PreferenceLoader panel at any time.
-        player.muted = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_isVideoMuted];
+        AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+        player.muted = [config axs_reachwall_isVideoMuted];
 
         [self axs_reachwall_stopVideo];
         self.player = player;
@@ -574,7 +925,9 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 
         AxsReachWallWallpaperContainer *container = [self axs_reachwall_ensureContainer];
         AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:player];
-        layer.videoGravity = AVLayerVideoGravityResizeAspectFill;
+        BOOL fit = [config axs_reachwall_boolForKey:@"wallpaperFit" defaultValue:NO];
+        layer.videoGravity = fit ? AVLayerVideoGravityResizeAspect
+                                 : AVLayerVideoGravityResizeAspectFill;
         layer.frame = container.axs_videoView.bounds;
         [container.axs_videoView.layer addSublayer:layer];
         self.playerLayer = layer;
