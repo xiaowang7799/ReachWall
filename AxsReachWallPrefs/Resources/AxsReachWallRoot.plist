@@ -114,7 +114,7 @@
         <dict>
             <key>cell</key><string>PSGroupCell</string>
             <key>label</key><string>信息叠加条</string>
-            <key>footerText</key><string>默认贴屏幕边缘竖排逐行显示，避开灵动岛；关闭「竖排逐行」可恢复居中横条。</string>
+            <key>footerText</key><string>默认贴屏幕边缘竖排逐行显示，避开灵动岛；关闭「竖排逐行」可恢复居中横条。水平/垂直位置可微调，负值向左/上，正值向右/下。</string>
         </dict>
         <dict>
             <key>cell</key><string>PSSwitchCell</string>
@@ -153,6 +153,20 @@
         </dict>
         <dict>
             <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>CPU 占用（实时）</string>
+            <key>key</key><string>infoCPU</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>发热状态（系统热等级）</string>
+            <key>key</key><string>infoThermal</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
             <key>label</key><string>时间</string>
             <key>key</key><string>infoClock</string>
             <key>defaults</key><string>com.axs.reachwall</string>
@@ -164,6 +178,28 @@
             <key>key</key><string>infoAtTop</string>
             <key>defaults</key><string>com.axs.reachwall</string>
             <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSliderCell</string>
+            <key>label</key><string>水平位置（左右）</string>
+            <key>key</key><string>infoOffsetX</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><real>0</real>
+            <key>min</key><real>-160</real>
+            <key>max</key><real>160</real>
+            <key>isContinuous</key><false/>
+            <key>showValue</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSliderCell</string>
+            <key>label</key><string>垂直位置（上下）</string>
+            <key>key</key><string>infoOffsetY</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><real>0</real>
+            <key>min</key><real>-160</real>
+            <key>max</key><real>160</real>
+            <key>isContinuous</key><false/>
+            <key>showValue</key><true/>
         </dict>
         <dict>
             <key>cell</key><string>PSEditTextCell</string>

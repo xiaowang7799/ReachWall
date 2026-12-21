@@ -8,6 +8,7 @@
 #import <dlfcn.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#import <mach/mach.h>
 
 #import "AxsReachWallConfig.h"
 #import "AxsReachWallPreferences.h"
@@ -127,6 +128,56 @@ static NSString *axs_reachwall_formatSpeed(uint64_t bytes) {
     return [NSString stringWithFormat:@"%.1f MB/s", value];
 }
 
+#pragma mark - CPU usage & thermal state
+
+// System-wide CPU load from Mach host statistics (public API, no entitlements
+// needed). Kept as natural_t deltas so the 32-bit tick counters wrap around
+// correctly. The first call only establishes a baseline and returns -1.
+static natural_t axsCPUIdleTicks = 0;
+static natural_t axsCPUTotalTicks = 0;
+static BOOL axsCPUHasBaseline = NO;
+
+static double axs_reachwall_cpuUsagePercent(void) {
+    host_cpu_load_info_data_t info;
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    kern_return_t kr = host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO,
+                                       (host_info_t)&info, &count);
+    if (kr != KERN_SUCCESS) return -1.0;
+
+    natural_t user = info.cpu_ticks[CPU_STATE_USER];
+    natural_t system = info.cpu_ticks[CPU_STATE_SYSTEM];
+    natural_t nice = info.cpu_ticks[CPU_STATE_NICE];
+    natural_t idle = info.cpu_ticks[CPU_STATE_IDLE];
+    natural_t total = user + system + nice + idle;
+
+    natural_t dTotal = total - axsCPUTotalTicks;
+    natural_t dIdle = idle - axsCPUIdleTicks;
+    axsCPUTotalTicks = total;
+    axsCPUIdleTicks = idle;
+
+    if (!axsCPUHasBaseline) {
+        axsCPUHasBaseline = YES;
+        return -1.0;
+    }
+    if (dTotal == 0) return -1.0;
+    double usage = 100.0 * (double)(dTotal - dIdle) / (double)dTotal;
+    return MIN(MAX(usage, 0.0), 100.0);
+}
+
+// iOS exposes the device's thermal pressure as NSProcessInfoThermalState since
+// iOS 11. Reading a literal Celsius value would require private IOKit sensor
+// clients (fragile and easy to break across firmwares), so we show the official
+// thermal level instead.
+static NSString *axs_reachwall_thermalText(void) {
+    switch ([NSProcessInfo processInfo].thermalState) {
+        case NSProcessInfoThermalStateFair:    return @"发热 偏高";
+        case NSProcessInfoThermalStateSerious: return @"发热 较高";
+        case NSProcessInfoThermalStateCritical:return @"发热 严重";
+        case NSProcessInfoThermalStateNominal:
+        default:                               return @"发热 正常";
+    }
+}
+
 #pragma mark - MediaRemote
 
 typedef void (*AXSMRGetNowPlayingInfo)(dispatch_queue_t, void (^)(CFDictionaryRef));
@@ -184,6 +235,9 @@ static void axs_reachwall_sendMRCommand(unsigned int command) {
 @property (nonatomic, strong) UIView *axs_infoBar;
 @property (nonatomic, strong) UILabel *axs_infoLabel;
 @property (nonatomic, assign) NSUInteger axs_infoLineCount;
+// CPU text is produced by the timer (needs two samples); thermal is read on
+// demand inside updateInfoBar.
+@property (nonatomic, copy) NSString *axs_cpuText;
 @property (nonatomic, strong) UIView *axs_musicBar;
 @property (nonatomic, strong) UIImageView *axs_artworkView;
 @property (nonatomic, strong) NSData *axs_lastArtworkData;
@@ -364,7 +418,15 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
         for (NSString *symbol in symbols) {
             UIImageView *icon = nil;
             UIView *circle = axs_reachwall_roundButton(symbol, &icon);
+            // No dark disc behind the quick actions: let the wallpaper show
+            // through. A soft shadow on the glyph keeps it legible on light
+            // wallpapers without reintroducing a visible black background.
+            circle.backgroundColor = UIColor.clearColor;
             circle.layer.cornerRadius = 18.0;
+            icon.layer.shadowColor = UIColor.blackColor.CGColor;
+            icon.layer.shadowOpacity = 0.85;
+            icon.layer.shadowRadius = 3.0;
+            icon.layer.shadowOffset = CGSizeZero;
             [quickBar addSubview:circle];
             if (icon) [quickIcons addObject:icon];
         }
@@ -390,8 +452,8 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
     for (NSUInteger i = 0; i < self.axs_quickBar.subviews.count; i++) {
         UIView *circle = self.axs_quickBar.subviews[i];
         circle.backgroundColor = (i == (NSUInteger)index)
-            ? [UIColor colorWithWhite:1.0 alpha:0.38]
-            : [UIColor colorWithWhite:0.0 alpha:0.34];
+            ? [UIColor colorWithWhite:1.0 alpha:0.3]
+            : UIColor.clearColor;
     }
 }
 
@@ -546,6 +608,25 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
     }
     CGRect infoFrame = self.axs_infoBar.hidden ? CGRectZero
                                                : CGRectMake(infoX, infoY, infoW, infoH);
+    if (!self.axs_infoBar.hidden) {
+        // Manual fine positioning from the settings panel: negative = left/up.
+        CGFloat offX = (CGFloat)[config axs_reachwall_doubleForKey:@"infoOffsetX"
+                                                      defaultValue:0.0];
+        CGFloat offY = (CGFloat)[config axs_reachwall_doubleForKey:@"infoOffsetY"
+                                                      defaultValue:0.0];
+        offX = MIN(MAX(offX, -160.0), 160.0);
+        offY = MIN(MAX(offY, -160.0), 160.0);
+        infoFrame.origin.x += offX;
+        infoFrame.origin.y += offY;
+        // Keep the bar inside the on-screen strip so it can never be dragged
+        // out of view by an extreme slider value.
+        CGFloat minX = visible.origin.x + 2.0;
+        CGFloat maxX = MAX(minX, CGRectGetMaxX(visible) - infoW - 2.0);
+        CGFloat minY = visible.origin.y + 2.0;
+        CGFloat maxY = MAX(minY, CGRectGetMaxY(visible) - infoH - 2.0);
+        infoFrame.origin.x = MIN(MAX(infoFrame.origin.x, minX), maxX);
+        infoFrame.origin.y = MIN(MAX(infoFrame.origin.y, minY), maxY);
+    }
     self.axs_infoBar.frame = infoFrame;
     self.axs_infoLabel.frame = vertical
         ? CGRectMake(7.0, 5.0, infoW - 14.0, MAX(infoH - 10.0, lineH))
@@ -643,6 +724,14 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
     if ([config axs_reachwall_boolForKey:@"infoNetwork" defaultValue:YES]) {
         NSString *speed = self.axs_infoLabel.accessibilityHint;
         if (speed.length > 0) [parts addObject:speed];
+    }
+    if ([config axs_reachwall_boolForKey:@"infoCPU" defaultValue:NO]) {
+        // Value is refreshed by the timer; before the first two samples it is
+        // nil, so show a placeholder instead of an empty line.
+        [parts addObject:self.axs_cpuText ?: @"CPU --"];
+    }
+    if ([config axs_reachwall_boolForKey:@"infoThermal" defaultValue:NO]) {
+        [parts addObject:axs_reachwall_thermalText()];
     }
     NSString *custom = [config axs_reachwall_stringForKey:@"infoCustomText" defaultValue:@""];
     if (custom.length > 0) [parts addObject:custom];
@@ -1062,6 +1151,17 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         self.lastNetworkBytes = bytes;
         container.axs_infoLabel.accessibilityHint = bytes > previous
             ? axs_reachwall_formatSpeed(bytes - previous) : @"0 B/s";
+    }
+    // CPU load needs a delta between two samples; one host_statistics call per
+    // tick is negligible compared to the label/layout work already done here.
+    BOOL cpuOn = showInfo && [config axs_reachwall_boolForKey:@"infoCPU" defaultValue:NO];
+    if (cpuOn) {
+        double usage = axs_reachwall_cpuUsagePercent();
+        container.axs_cpuText = usage >= 0.0
+            ? [NSString stringWithFormat:@"CPU %.0f%%", usage] : @"CPU --";
+    } else if (container.axs_cpuText) {
+        axsCPUHasBaseline = NO;
+        container.axs_cpuText = nil;
     }
     if (showInfo) [container axs_reachwall_updateInfoBar];
 
