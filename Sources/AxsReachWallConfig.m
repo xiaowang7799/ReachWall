@@ -56,6 +56,13 @@ static void axs_reachwall_preferencesDidChange(CFNotificationCenterRef center, v
     return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : YES;
 }
 
+// Wallpaper videos are muted by default so opening Reachability never blasts
+// audio. The PreferenceLoader switch can turn this off at any time.
+- (BOOL)axs_reachwall_isVideoMuted {
+    id value = [self axs_reachwall_valueForKey:@"videoMuted" defaultValue:@(YES)];
+    return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : YES;
+}
+
 - (NSString *)axs_reachwall_customWallpaperPathValue {
     id value = [self axs_reachwall_valueForKey:@"customWallpaperPath" defaultValue:nil];
     if ([value isKindOfClass:[NSString class]]) {

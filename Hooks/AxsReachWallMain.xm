@@ -5,9 +5,14 @@
 #import "AxsReachWallPrivate.h"
 
 static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
-    BOOL shouldActivate = active && [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_isEnabled];
     void (^update)(void) = ^{
-        [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_setActive:shouldActivate manager:manager];
+        @try {
+            BOOL shouldActivate = active && [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_isEnabled];
+            [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_setActive:shouldActivate manager:manager];
+        } @catch (__unused NSException *exception) {
+            // A tweak exception must never reach SpringBoard: that is what
+            // drops the device into Safe Mode.
+        }
     };
     if ([NSThread isMainThread]) {
         update();
@@ -19,14 +24,18 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
 // SBWallpaperController's only way to obtain the original wallpaper image on
 // iOS 14/17 is the SBWallpaperServerDelegate callback. Observe it and cache the
 // raw data so the overlay can show the system wallpaper without a server ref.
+// The cache is a class method and does not create the overlay singleton: this
+// hook can run before UIKit is ready during SpringBoard startup.
 %hook SBWallpaperController
 
 - (void)wallpaperServer:(id)server fetchOriginalImageDataForVariant:(NSInteger)variant
       completionHandler:(void (^)(NSData *data))completion {
     void (^wrapped)(NSData *) = ^(NSData *data) {
-        if (data.length > 0) {
-            [[AxsReachWallOverlayController axs_reachwall_shared]
-                axs_reachwall_cacheWallpaperData:data forVariant:variant];
+        @try {
+            if (data.length > 0) {
+                [AxsReachWallOverlayController axs_reachwall_cacheWallpaperData:data forVariant:variant];
+            }
+        } @catch (__unused NSException *exception) {
         }
         if (completion) completion(data);
     };
@@ -43,9 +52,12 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
 - (void)viewWillAppear:(BOOL)animated {
     %orig(animated);
     void (^attach)(void) = ^{
-        UIView *view = self.view;
-        if ([view isKindOfClass:[UIView class]]) {
-            [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_attachToBackgroundView:view];
+        @try {
+            UIView *view = self.view;
+            if ([view isKindOfClass:[UIView class]]) {
+                [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_attachToBackgroundView:view];
+            }
+        } @catch (__unused NSException *exception) {
         }
     };
     if ([NSThread isMainThread]) {
@@ -61,14 +73,14 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
 
 - (void)_updateReachabilityModeActive:(BOOL)active animated:(BOOL)animated {
     %orig(active, animated);
-    axs_reachwall_update(active, self);
+    @try {
+        axs_reachwall_update(active, self);
+    } @catch (__unused NSException *exception) {
+    }
 }
 
 %end
 
-%ctor {
-    @autoreleasepool {
-        [AxsReachWallConfig axs_reachwall_shared];
-        [AxsReachWallOverlayController axs_reachwall_shared];
-    }
-}
+// No %ctor is defined on purpose: creating a UIView-backed singleton while the
+// dylib loads can crash SpringBoard and drop the device into Safe Mode. The
+// overlay is initialised lazily on first hook use instead.

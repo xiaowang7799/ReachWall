@@ -14,7 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 // SBReachabilityBackgroundViewController viewWillAppear:.
 - (void)axs_reachwall_attachToBackgroundView:(UIView *)backgroundView;
 // Caches the raw system wallpaper data observed from SBWallpaperController.
-- (void)axs_reachwall_cacheWallpaperData:(NSData *)data forVariant:(NSInteger)variant;
+// This is a class method on purpose: the SBWallpaperController hook can run
+// very early in SpringBoard startup, before UIKit is safe to use. Caching must
+// not create the overlay singleton (which owns UIKit views).
++ (void)axs_reachwall_cacheWallpaperData:(NSData *)data forVariant:(NSInteger)variant;
 @end
 
 NS_ASSUME_NONNULL_END

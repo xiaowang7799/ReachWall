@@ -28,6 +28,13 @@
             <key>defaults</key><string>com.axs.reachwall</string>
             <key>default</key><string></string>
         </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>视频静音</string>
+            <key>key</key><string>videoMuted</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
 
     </array>
 </dict>

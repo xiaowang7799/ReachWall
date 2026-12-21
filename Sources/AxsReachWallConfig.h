@@ -30,6 +30,7 @@ static inline AxsReachWallMediaType axs_reachwall_mediaTypeForPath(NSString *pat
 @interface AxsReachWallConfig : NSObject
 + (instancetype)axs_reachwall_shared;
 - (BOOL)axs_reachwall_isEnabled;
+- (BOOL)axs_reachwall_isVideoMuted;
 - (NSString *)axs_reachwall_customWallpaperPathValue;
 - (AxsReachWallMediaType)axs_reachwall_customWallpaperMediaType;
 - (id)axs_reachwall_valueForKey:(NSString *)key defaultValue:(id)defaultValue;
