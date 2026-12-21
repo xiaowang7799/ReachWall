@@ -35,26 +35,33 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
 
 %end
 
+// The upper half of the reachability UI is owned by
+// SBReachabilityBackgroundView, specifically its _topWallpaperEffectView.
+// Attach our wallpaper container there so it occupies the upper half.
+%hook SBReachabilityBackgroundViewController
+
+- (void)viewWillAppear:(BOOL)animated {
+    %orig(animated);
+    void (^attach)(void) = ^{
+        UIView *view = self.view;
+        if ([view isKindOfClass:[UIView class]]) {
+            [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_attachToBackgroundView:view];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        attach();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), attach);
+    }
+}
+
+%end
+
 %hook SBReachabilityManager
 
 - (void)_updateReachabilityModeActive:(BOOL)active animated:(BOOL)animated {
     %orig(active, animated);
     axs_reachwall_update(active, self);
-}
-
-- (void)_notifyObserversReachabilityYOffsetDidChange {
-    %orig;
-    if (!self.reachabilityModeActive) {
-        return;
-    }
-    void (^update)(void) = ^{
-        [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_updateLayoutWithManager:self];
-    };
-    if ([NSThread isMainThread]) {
-        update();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), update);
-    }
 }
 
 %end

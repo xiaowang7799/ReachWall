@@ -10,21 +10,83 @@
 
 static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 
+// Container that keeps its image/video/gradient layers pinned to its bounds.
+// The container itself is sized by Auto Layout; its sublayers use frames, so
+// they must be refreshed whenever the container's bounds change.
+@interface AxsReachWallWallpaperContainer : UIView
+@property (nonatomic, strong) CAGradientLayer *axs_gradientLayer;
+@property (nonatomic, strong) UIImageView *axs_imageView;
+@property (nonatomic, strong) UIView *axs_videoView;
+@end
+
+@implementation AxsReachWallWallpaperContainer
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.accessibilityElementsHidden = YES;
+        [self setIsAccessibilityElement:NO];
+
+        // Gradient fallback: a soft blue tone reminiscent of a default
+        // wallpaper. Always beneath the image/video layers.
+        CAGradientLayer *gradient = [CAGradientLayer layer];
+        gradient.colors = @[
+            (id)[UIColor colorWithRed:0.36 green:0.64 blue:0.96 alpha:1.0].CGColor,
+            (id)[UIColor colorWithRed:0.16 green:0.36 blue:0.72 alpha:1.0].CGColor
+        ];
+        gradient.startPoint = CGPointMake(0.0, 0.0);
+        gradient.endPoint = CGPointMake(1.0, 1.0);
+        [self.layer addSublayer:gradient];
+        self.axs_gradientLayer = gradient;
+
+        UIImageView *imageView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        imageView.contentMode = UIViewContentModeScaleAspectFill;
+        imageView.clipsToBounds = YES;
+        imageView.userInteractionEnabled = NO;
+        imageView.accessibilityElementsHidden = YES;
+        [imageView setIsAccessibilityElement:NO];
+        imageView.hidden = YES;
+        [self addSubview:imageView];
+        self.axs_imageView = imageView;
+
+        UIView *videoView = [[UIView alloc] initWithFrame:CGRectZero];
+        videoView.userInteractionEnabled = NO;
+        videoView.accessibilityElementsHidden = YES;
+        [videoView setIsAccessibilityElement:NO];
+        videoView.hidden = YES;
+        videoView.clipsToBounds = YES;
+        [self addSubview:videoView];
+        self.axs_videoView = videoView;
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = self.bounds;
+    self.axs_gradientLayer.frame = bounds;
+    self.axs_imageView.frame = bounds;
+    self.axs_videoView.frame = bounds;
+    // AVPlayerLayer is a sublayer of videoView, not a subview.
+    for (CALayer *layer in self.axs_videoView.layer.sublayers) {
+        if ([layer isKindOfClass:[AVPlayerLayer class]]) {
+            layer.frame = self.axs_videoView.bounds;
+        }
+    }
+}
+
+@end
+
 @interface AxsReachWallOverlayController ()
-@property (nonatomic, weak) UIWindow *reachabilityWindow;
-// A single container hosts a gradient fallback plus either an image or video
-// layer. The gradient guarantees the reachability area is never pure black.
-@property (nonatomic, strong) UIView *wallpaperContainer;
-@property (nonatomic, strong) CAGradientLayer *gradientLayer;
-@property (nonatomic, strong) UIImageView *wallpaperImageView;
-@property (nonatomic, strong) UIView *videoView;
+@property (nonatomic, weak) UIView *topWallpaperEffectView;
+@property (nonatomic, strong) AxsReachWallWallpaperContainer *wallpaperContainer;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) AVQueuePlayer *player;
 @property (nonatomic, strong) AVPlayerLooper *playerLooper;
 @property (nonatomic, assign, getter=isActive) BOOL active;
 @property (nonatomic, assign) NSUInteger requestGeneration;
 // Raw wallpaper image data observed from the system wallpaper controller.
-// A serial queue guards it because the hook may fire off the main thread.
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSData *> *wallpaperDataCache;
 @property (nonatomic, strong) dispatch_queue_t cacheQueue;
 - (void)axs_reachwall_loadSystemWallpaper;
@@ -49,6 +111,9 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
         _wallpaperDataCache = [NSMutableDictionary dictionary];
         _cacheQueue = dispatch_queue_create("com.axs.reachwall.wallpaper-cache",
                                             DISPATCH_QUEUE_CONCURRENT);
+        // Create the container up front so content can be loaded regardless of
+        // whether attach (viewWillAppear) or setActive (reachability toggle) fires first.
+        _wallpaperContainer = [[AxsReachWallWallpaperContainer alloc] initWithFrame:CGRectZero];
     }
     return self;
 }
@@ -68,55 +133,49 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
     return data;
 }
 
-#pragma mark - Container setup
+#pragma mark - Attachment to the upper-half wallpaper view
 
-- (void)axs_reachwall_ensureContainerInWindow:(UIWindow *)window {
-    UIView *container = self.wallpaperContainer;
-    if (!container) {
-        container = [[UIView alloc] initWithFrame:CGRectZero];
-        container.userInteractionEnabled = NO;
-        container.accessibilityElementsHidden = YES;
-        [container setIsAccessibilityElement:NO];
-        self.wallpaperContainer = container;
+- (void)axs_reachwall_attachToBackgroundView:(UIView *)backgroundView {
+    NSAssert([NSThread isMainThread], @"ReachWall must update UIKit on the main thread");
+    if (![backgroundView isKindOfClass:[UIView class]]) return;
 
-        // Gradient fallback: a soft blue tone reminiscent of a default
-        // wallpaper. Always present beneath the image/video layers.
-        CAGradientLayer *gradient = [CAGradientLayer layer];
-        gradient.colors = @[
-            (id)[UIColor colorWithRed:0.36 green:0.64 blue:0.96 alpha:1.0].CGColor,
-            (id)[UIColor colorWithRed:0.16 green:0.36 blue:0.72 alpha:1.0].CGColor
-        ];
-        gradient.startPoint = CGPointMake(0.0, 0.0);
-        gradient.endPoint = CGPointMake(1.0, 1.0);
-        gradient.frame = container.bounds;
-        [container.layer addSublayer:gradient];
-        self.gradientLayer = gradient;
-
-        UIImageView *imageView = [[UIImageView alloc] initWithFrame:CGRectZero];
-        imageView.contentMode = UIViewContentModeScaleAspectFill;
-        imageView.clipsToBounds = YES;
-        imageView.userInteractionEnabled = NO;
-        imageView.accessibilityElementsHidden = YES;
-        [imageView setIsAccessibilityElement:NO];
-        imageView.hidden = YES;
-        [container addSubview:imageView];
-        self.wallpaperImageView = imageView;
-
-        UIView *videoView = [[UIView alloc] initWithFrame:CGRectZero];
-        videoView.userInteractionEnabled = NO;
-        videoView.accessibilityElementsHidden = YES;
-        [videoView setIsAccessibilityElement:NO];
-        videoView.hidden = YES;
-        videoView.clipsToBounds = YES;
-        [container addSubview:videoView];
-        self.videoView = videoView;
+    // The upper half of the reachability UI is _topWallpaperEffectView inside
+    // SBReachabilityBackgroundView. Attaching to the reachabilityWindow instead
+    // lands in the lower half, which is why the video appeared there.
+    UIView *topView = nil;
+    @try {
+        topView = [backgroundView valueForKey:@"_topWallpaperEffectView"];
+    } @catch (NSException *exception) {
+        topView = nil;
     }
+    if (![topView isKindOfClass:[UIView class]]) topView = backgroundView;
+    self.topWallpaperEffectView = topView;
 
-    if (container.superview != window) {
+    AxsReachWallWallpaperContainer *container = self.wallpaperContainer;
+    [NSLayoutConstraint deactivateConstraints:container.constraints];
+    if (container.superview != topView) {
         [container removeFromSuperview];
-        [window addSubview:container];
+        [topView addSubview:container];
     }
-    [window bringSubviewToFront:container];
+    [topView bringSubviewToFront:container];
+
+    // Pin the container to all four edges so it tracks the effect view's size
+    // through rotations and reachability transitions.
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [container.topAnchor constraintEqualToAnchor:topView.topAnchor constant:0.0],
+        [container.bottomAnchor constraintEqualToAnchor:topView.bottomAnchor constant:0.0],
+        [container.leadingAnchor constraintEqualToAnchor:topView.leadingAnchor constant:0.0],
+        [container.trailingAnchor constraintEqualToAnchor:topView.trailingAnchor constant:0.0]
+    ]];
+    [container layoutIfNeeded];
+
+    // If setActive fired before the view appeared, content was loaded into the
+    // (then detached) container and is already retained. Re-trigger the load so
+    // asynchronous image decoding re-applies to the now-attached container.
+    if (self.isActive) {
+        [self axs_reachwall_loadCurrentWallpaper];
+    }
 }
 
 - (void)axs_reachwall_stopVideo {
@@ -136,55 +195,24 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 
     if (!active) {
         [self axs_reachwall_stopVideo];
-        self.wallpaperImageView.image = nil;
-        self.wallpaperImageView.hidden = YES;
-        self.videoView.hidden = YES;
+        self.wallpaperContainer.axs_imageView.image = nil;
+        self.wallpaperContainer.axs_imageView.hidden = YES;
+        self.wallpaperContainer.axs_videoView.hidden = YES;
         [self.wallpaperContainer removeFromSuperview];
-        self.reachabilityWindow = nil;
+        self.topWallpaperEffectView = nil;
         return;
     }
 
-    [self axs_reachwall_updateLayoutWithManager:manager];
     [self axs_reachwall_loadCurrentWallpaper];
-}
-
-- (void)axs_reachwall_updateLayoutWithManager:(SBReachabilityManager *)manager {
-    NSAssert([NSThread isMainThread], @"ReachWall must update UIKit on the main thread");
-    if (!self.isActive) {
-        return;
-    }
-
-    // Both iOS 14 and iOS 17 store this as _reachabilityWindow. KVC also
-    // avoids introducing a second window into SpringBoard's reachability stack.
-    UIWindow *window = [manager valueForKey:@"reachabilityWindow"];
-    if (![window isKindOfClass:[UIWindow class]]) {
-        return;
-    }
-    self.reachabilityWindow = window;
-
-    [self axs_reachwall_ensureContainerInWindow:window];
-
-    UIView *container = self.wallpaperContainer;
-    CGRect bounds = window.bounds;
-    CGFloat offset = (CGFloat)manager.effectiveReachabilityYOffset;
-    CGFloat visibleHeight = MAX(0.0, MIN(CGRectGetHeight(bounds), offset));
-    container.frame = CGRectMake(CGRectGetMinX(bounds), CGRectGetMinY(bounds),
-                                 CGRectGetWidth(bounds), visibleHeight);
-    self.gradientLayer.frame = container.bounds;
-
-    CGRect mediaFrame = container.bounds;
-    self.wallpaperImageView.frame = mediaFrame;
-    self.videoView.frame = mediaFrame;
-    self.playerLayer.frame = mediaFrame;
 }
 
 #pragma mark - Wallpaper loading
 
 - (void)axs_reachwall_loadCurrentWallpaper {
-    NSString *customPath = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_customWallpaperPathValue];
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    NSString *customPath = [config axs_reachwall_customWallpaperPathValue];
     if (customPath.length > 0) {
-        AxsReachWallMediaType type = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_customWallpaperMediaType];
-        if (type == AxsReachWallMediaTypeVideo) {
+        if ([config axs_reachwall_customWallpaperMediaType] == AxsReachWallMediaTypeVideo) {
             [self axs_reachwall_loadVideoFromPath:customPath];
         } else {
             [self axs_reachwall_loadImageFromPath:customPath];
@@ -196,24 +224,18 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 
 // Try to read the live wallpaper image directly from the wallpaper view. The
 // delegate callback is not guaranteed to have fired (e.g. right after a
-// respring), so this is a second source. All calls are runtime-guarded because
-// the private API differs between iOS versions.
+// respring), so this is a second source. All calls are runtime-guarded.
 - (nullable UIImage *)axs_reachwall_liveSystemWallpaperImage {
     id controller = [objc_getClass("SBWallpaperController") performSelector:@selector(sharedInstance)];
     if (!controller) return nil;
 
-    // _wallpaperViewForVariant: takes a scalar (long long), so it must be
-    // invoked with objc_msgSend rather than performSelector:withObject:.
     SEL sel = NSSelectorFromString(@"_wallpaperViewForVariant:");
     if (![controller respondsToSelector:sel]) return nil;
     @try {
         id (*msgSend)(id, SEL, long long) = (id (*)(id, SEL, long long))objc_msgSend;
         id view = msgSend(controller, sel, (long long)AxsReachWallHomeScreenWallpaperVariant);
         if (!view) return nil;
-        // PBUIWallpaperView (iOS 17) and SBFWallpaperView (iOS 14) both carry
-        // a wallpaperImage; try the common keys as a fallback.
-        NSArray *imageKeys = @[@"wallpaperImage", @"untreatedWallpaperImage"];
-        for (NSString *key in imageKeys) {
+        for (NSString *key in @[@"wallpaperImage", @"untreatedWallpaperImage"]) {
             id image = [view valueForKey:key];
             if ([image isKindOfClass:[UIImage class]]) return image;
         }
@@ -224,27 +246,21 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 }
 
 - (void)axs_reachwall_loadSystemWallpaper {
-    // iOS 14/17 do not expose a two-argument fetch method on
-    // SBWallpaperController. The real image data arrives through the
-    // SBWallpaperServerDelegate callback, which the tweak observes and caches.
     NSData *data = [self axs_reachwall_cachedWallpaperDataForVariant:AxsReachWallHomeScreenWallpaperVariant];
     if (data.length == 0) {
         // Cache miss: try the live wallpaper view on this (main) thread. The
         // image is already decoded, so this is cheap and UIKit-safe.
-        [self axs_reachwall_showImage:[self axs_reachwall_liveSystemWallpaperImage]];  // nil keeps the gradient fallback
+        [self axs_reachwall_showImage:[self axs_reachwall_liveSystemWallpaperImage]];
         return;
     }
 
     NSUInteger request = self.requestGeneration;
     __weak typeof(self) weakSelf = self;
-    // Decode off the main thread to keep SpringBoard's gesture smooth.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         UIImage *image = [UIImage imageWithData:data];
         dispatch_async(dispatch_get_main_queue(), ^{
             AxsReachWallOverlayController *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.isActive || request != strongSelf.requestGeneration) {
-                return;
-            }
+            if (!strongSelf || !strongSelf.isActive || request != strongSelf.requestGeneration) return;
             [strongSelf axs_reachwall_showImage:image];
         });
     });
@@ -252,9 +268,10 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 
 - (void)axs_reachwall_showImage:(nullable UIImage *)image {
     [self axs_reachwall_stopVideo];
-    self.wallpaperImageView.image = image;
-    self.wallpaperImageView.hidden = (image == nil);
-    self.videoView.hidden = YES;
+    AxsReachWallWallpaperContainer *container = self.wallpaperContainer;
+    container.axs_imageView.image = image;
+    container.axs_imageView.hidden = (image == nil);
+    container.axs_videoView.hidden = YES;
 }
 
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path {
@@ -262,22 +279,16 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 
     NSUInteger request = self.requestGeneration;
     __weak typeof(self) weakSelf = self;
-    // The selected file lives on the same mobile-user volume as SpringBoard,
-    // so reading it off-thread avoids blocking the reachability transition.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSData *data = [NSData dataWithContentsOfFile:path options:0 error:NULL];
         UIImage *image = data.length > 0 ? [UIImage imageWithData:data] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             AxsReachWallOverlayController *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.isActive || request != strongSelf.requestGeneration) {
-                return;
-            }
+            if (!strongSelf || !strongSelf.isActive || request != strongSelf.requestGeneration) return;
             if (image) {
                 [strongSelf axs_reachwall_showImage:image];
                 return;
             }
-            // Custom file missing or undecodable: fall back to the live system
-            // wallpaper, then to the gradient (handled in loadSystemWallpaper).
             [strongSelf axs_reachwall_loadSystemWallpaper];
         });
     });
@@ -299,15 +310,16 @@ static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
     self.player = player;
     self.playerLooper = looper;
 
+    AxsReachWallWallpaperContainer *container = self.wallpaperContainer;
     AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:player];
     layer.videoGravity = AVLayerVideoGravityResizeAspectFill;
-    layer.frame = self.videoView.bounds;
-    [self.videoView.layer addSublayer:layer];
+    layer.frame = container.axs_videoView.bounds;
+    [container.axs_videoView.layer addSublayer:layer];
     self.playerLayer = layer;
 
-    self.wallpaperImageView.hidden = YES;
-    self.wallpaperImageView.image = nil;
-    self.videoView.hidden = NO;
+    container.axs_imageView.hidden = YES;
+    container.axs_imageView.image = nil;
+    container.axs_videoView.hidden = NO;
     [player play];
 }
 
