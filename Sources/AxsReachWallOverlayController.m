@@ -12,6 +12,13 @@
 
 static NSInteger const AxsReachWallHomeScreenWallpaperVariant = 1;
 
+// Reachability's app card has rounded top corners, and the final Y offset can
+// be a few points larger than the value reported mid-animation (observed 373
+// -> 381 on iOS 17.3.1). Extend the wallpaper past the seam so the black
+// system background never shows through the gap or the corners. The app card
+// sits above the effect view in the hierarchy, so the extra strip is occluded.
+static CGFloat const AxsReachWallSeamOverlap = 48.0;
+
 // Wallpaper data is cached without touching the overlay singleton. The
 // SBWallpaperController delegate hook can fire during SpringBoard startup,
 // before it is safe to create UIKit objects from a tweak constructor.
@@ -161,9 +168,10 @@ static CGFloat axs_reachwall_appTop(void) {
     CGFloat appTop = axs_reachwall_appTop();
     CGFloat realTop = [self axs_reachwall_realTop];
     // The visible strip on screen is [0, appTop]. In this view's own
-    // coordinates that is [-realTop, -realTop + appTop].
+    // coordinates that is [-realTop, -realTop + appTop]. The overlap adds a
+    // little extra below the seam to hide the system's black background.
     CGFloat y = -realTop;
-    CGFloat h = appTop;
+    CGFloat h = appTop + AxsReachWallSeamOverlap;
     if (!isfinite(y) || !isfinite(h) || h < 80) return bounds;
     return CGRectMake(0.0, y, width, h);
 }
