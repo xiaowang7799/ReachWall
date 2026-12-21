@@ -8,7 +8,11 @@
 #import <dlfcn.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#import <netinet/in.h>
 #import <mach/mach.h>
+#import <mach/mach_init.h>
+#import <mach/host_info.h>
+#import <mach/vm_statistics.h>
 #import <math.h>
 
 #import "AxsReachWallConfig.h"
@@ -265,6 +269,96 @@ static NSString *axs_reachwall_temperatureText(void) {
     return axs_reachwall_thermalText();
 }
 
+#pragma mark - Extra metrics, appearance helpers and status file
+
+// Set by the periodic throttle check. When active, video playback and the
+// expensive visual effects are suppressed until the device cools down or is
+// charged, and the refresh timer is slowed further.
+static BOOL axsThrottleActive = NO;
+static BOOL axsHapticEnabled = YES;
+
+static void axs_reachwall_haptic(void) {
+    if (!axsHapticEnabled) return;
+    @try {
+        static UIImpactFeedbackGenerator *generator;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            generator = [[UIImpactFeedbackGenerator alloc]
+                         initWithStyle:UIImpactFeedbackStyleLight];
+        });
+        [generator impactOccurred];
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+static NSString *axs_reachwall_freeMemoryText(void) {
+    vm_statistics_data_t info;
+    mach_msg_type_number_t count = HOST_VM_INFO_COUNT;
+    kern_return_t kr = host_statistics(mach_host_self(), HOST_VM_INFO,
+                                       (host_info_t)&info, &count);
+    if (kr != KERN_SUCCESS) return nil;
+    if (vm_page_size == 0) return nil;
+    double freeMB = (double)info.free_count * (double)vm_page_size / (1024.0 * 1024.0);
+    if (!isfinite(freeMB) || freeMB < 0.0) return nil;
+    return [NSString stringWithFormat:@"内存 %.0f MB", freeMB];
+}
+
+static NSString *axs_reachwall_freeStorageText(void) {
+    NSDictionary *attributes = [[NSFileManager defaultManager]
+        attributesOfFileSystemForPath:NSHomeDirectory() error:NULL];
+    NSNumber *free = attributes[NSFileSystemFreeSize];
+    if (![free isKindOfClass:[NSNumber class]]) return nil;
+    double gb = free.doubleValue / (1024.0 * 1024.0 * 1024.0);
+    if (!isfinite(gb) || gb < 0.0) return nil;
+    return gb >= 10.0 ? [NSString stringWithFormat:@"存储 %.0f GB", gb]
+                      : [NSString stringWithFormat:@"存储 %.1f GB", gb];
+}
+
+// Infer the active link from the interface list we already walk for the speed
+// readout. No private framework or entitlement is required.
+static NSString *axs_reachwall_networkTypeText(void) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0 || !list) return nil;
+    BOOL wifi = NO, cellular = NO;
+    for (struct ifaddrs *cursor = list; cursor; cursor = cursor->ifa_next) {
+        if (!cursor->ifa_addr || cursor->ifa_addr->sa_family != AF_INET || !cursor->ifa_name) continue;
+        NSString *name = [NSString stringWithUTF8String:cursor->ifa_name];
+        if ([name hasPrefix:@"en"]) wifi = YES;
+        else if ([name hasPrefix:@"pdp_ip"]) cellular = YES;
+    }
+    freeifaddrs(list);
+    if (wifi) return @"网络 Wi-Fi";
+    if (cellular) return @"网络 蜂窝";
+    return @"网络 无连接";
+}
+
+static UIColor *axs_reachwall_colorFromHex(NSString *hex) {
+    NSString *value = [[hex stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]] uppercaseString];
+    if ([value hasPrefix:@"#"]) value = [value substringFromIndex:1];
+    if (value.length != 6) return UIColor.whiteColor;
+    unsigned int rgb = 0;
+    if (![[NSScanner scannerWithString:value] scanHexInt:&rgb]) return UIColor.whiteColor;
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0 alpha:1.0];
+}
+
+// Small plist consumed by the "run self check" button in the settings panel.
+// Written only a few times per minute; never on a hot path.
+static void axs_reachwall_writeStatus(NSDictionary *status) {
+    @try {
+        NSString *directory = axs_reachwall_customWallpaperDirectory();
+        [[NSFileManager defaultManager] createDirectoryAtPath:directory
+                               withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:status
+                            format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+        [data writeToFile:[directory stringByAppendingPathComponent:@"status.plist"]
+                  options:NSDataWritingAtomic error:NULL];
+    } @catch (__unused NSException *exception) {
+    }
+}
+
 #pragma mark - MediaRemote
 
 typedef void (*AXSMRGetNowPlayingInfo)(dispatch_queue_t, void (^)(CFDictionaryRef));
@@ -318,10 +412,15 @@ static void axs_reachwall_sendMRCommand(unsigned int command) {
 @property (nonatomic, strong) UIVisualEffectView *axs_blurView;
 @property (nonatomic, strong) UIView *axs_dimView;
 @property (nonatomic, strong) CAGradientLayer *axs_vignetteLayer;
+@property (nonatomic, strong) CAGradientLayer *axs_seamLayer;
 // Overlays.
 @property (nonatomic, strong) UIView *axs_infoBar;
 @property (nonatomic, strong) UILabel *axs_infoLabel;
+@property (nonatomic, strong) UIImageView *axs_infoIconView;
 @property (nonatomic, assign) NSUInteger axs_infoLineCount;
+@property (nonatomic, copy) NSString *axs_memoryText;
+@property (nonatomic, copy) NSString *axs_storageText;
+@property (nonatomic, copy) NSString *axs_carrierText;
 // CPU needs two samples and the HID sensor read is comparatively heavier, so
 // both texts are produced by the timer and cached on the container.
 @property (nonatomic, copy) NSString *axs_cpuText;
@@ -336,6 +435,14 @@ static void axs_reachwall_sendMRCommand(unsigned int command) {
 @property (nonatomic, assign) BOOL axs_musicControlsEnabled;
 @property (nonatomic, strong) UIView *axs_quickBar;
 @property (nonatomic, strong) NSArray<UIImageView *> *axs_quickIcons;
+@property (nonatomic, strong) UIView *axs_progressTrack;
+@property (nonatomic, strong) UIView *axs_progressFill;
+@property (nonatomic, assign) double axs_musicDuration;
+@property (nonatomic, assign) double axs_musicElapsed;
+@property (nonatomic, strong) UIView *axs_longPressMenu;
+- (NSInteger)axs_reachwall_longPressIndexAtPoint:(CGPoint)point;
+- (void)axs_reachwall_showLongPressMenu:(BOOL)visible;
+- (void)axs_reachwall_applyCornerRadius:(CGFloat)radius;
 - (CGRect)axs_reachwall_contentRect;   // media strip, extends past the seam
 - (CGRect)axs_reachwall_visibleRect;   // on-screen strip, for the overlays
 - (CGFloat)axs_reachwall_realTop;
@@ -441,6 +548,22 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
         [self.layer addSublayer:vignette];
         self.axs_vignetteLayer = vignette;
 
+        // Soft fade at the seam. The last ~14% of the media strip sits under
+        // the system app card, so darkening it hides the hard edge without
+        // touching any of Reachability's own views.
+        CAGradientLayer *seam = [CAGradientLayer layer];
+        seam.colors = @[
+            (id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.30].CGColor
+        ];
+        seam.locations = @[@0.0, @0.86, @1.0];
+        seam.startPoint = CGPointMake(0.5, 0.0);
+        seam.endPoint = CGPointMake(0.5, 1.0);
+        seam.opacity = 0.0;
+        [self.layer addSublayer:seam];
+        self.axs_seamLayer = seam;
+
         UIView *infoBar = axs_reachwall_barBackground();
         // No dark panel behind the info text; the wallpaper shows through. A
         // soft shadow on the label keeps white text readable on light media.
@@ -458,9 +581,17 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
         infoLabel.layer.shadowRadius = 3.0;
         infoLabel.layer.shadowOffset = CGSizeZero;
         [infoBar addSubview:infoLabel];
+        UIImageView *infoIcon = [[UIImageView alloc] initWithFrame:CGRectZero];
+        infoIcon.contentMode = UIViewContentModeScaleAspectFit;
+        infoIcon.tintColor = UIColor.whiteColor;
+        infoIcon.image = [UIImage systemImageNamed:@"waveform.path.ecg"];
+        infoIcon.userInteractionEnabled = NO;
+        infoIcon.hidden = YES;
+        [infoBar addSubview:infoIcon];
         [self addSubview:infoBar];
         self.axs_infoBar = infoBar;
         self.axs_infoLabel = infoLabel;
+        self.axs_infoIconView = infoIcon;
 
         UIView *musicBar = axs_reachwall_barBackground();
         UIImageView *artwork = [[UIImageView alloc] initWithFrame:CGRectZero];
@@ -494,6 +625,17 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
             [buttons addObject:button];
             if (icon) [icons addObject:icon];
         }
+        UIView *progressTrack = [[UIView alloc] initWithFrame:CGRectZero];
+        progressTrack.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+        progressTrack.userInteractionEnabled = NO;
+        UIView *progressFill = [[UIView alloc] initWithFrame:CGRectZero];
+        progressFill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+        progressFill.userInteractionEnabled = NO;
+        [progressTrack addSubview:progressFill];
+        [musicBar addSubview:progressTrack];
+        self.axs_progressTrack = progressTrack;
+        self.axs_progressFill = progressFill;
+
         [self addSubview:musicBar];
         self.axs_musicBar = musicBar;
         self.axs_artworkView = artwork;
@@ -530,8 +672,47 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
         self.axs_quickBar = quickBar;
         self.axs_quickIcons = quickIcons;
         quickBar.hidden = YES;
+
+        // Long-press menu: a small temporary surface, hit-tested manually like
+        // the other controls. It never sits behind the info bar or the quick
+        // buttons, and disappears on the next tap.
+        UIView *menu = [[UIView alloc] initWithFrame:CGRectZero];
+        menu.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.22];
+        menu.layer.cornerRadius = 12.0;
+        menu.clipsToBounds = YES;
+        menu.userInteractionEnabled = NO;
+        menu.hidden = YES;
+        for (NSString *title in @[@"下一张壁纸", @"静音切换", @"模糊切换"]) {
+            UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+            label.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+            label.textColor = UIColor.whiteColor;
+            label.textAlignment = NSTextAlignmentCenter;
+            label.text = title;
+            label.userInteractionEnabled = NO;
+            label.layer.shadowColor = UIColor.blackColor.CGColor;
+            label.layer.shadowOpacity = 0.9;
+            label.layer.shadowRadius = 3.0;
+            label.layer.shadowOffset = CGSizeZero;
+            [menu addSubview:label];
+        }
+        [self addSubview:menu];
+        self.axs_longPressMenu = menu;
     }
     return self;
+}
+
+- (NSInteger)axs_reachwall_longPressIndexAtPoint:(CGPoint)point {
+    if (self.axs_longPressMenu.hidden) return -1;
+    CGRect frame = [self.axs_longPressMenu convertRect:self.axs_longPressMenu.bounds toView:self];
+    if (!CGRectContainsPoint(frame, point)) return -1;
+    CGFloat rowH = frame.size.height / 3.0;
+    NSInteger index = (NSInteger)((point.y - frame.origin.y) / MAX(rowH, 1.0));
+    return (index >= 0 && index < 3) ? index : -1;
+}
+
+- (void)axs_reachwall_showLongPressMenu:(BOOL)visible {
+    self.axs_longPressMenu.hidden = !visible;
+    [self setNeedsLayout];
 }
 
 - (NSInteger)axs_reachwall_quickIndexAtPoint:(CGPoint)point {
@@ -677,6 +858,16 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
                 self.axs_musicIcons[i].frame = CGRectMake(6.0, 6.0, 14.0, 14.0);
             }
         }
+        BOOL progressOn = [config axs_reachwall_boolForKey:@"showMusicProgress" defaultValue:YES]
+                          && self.axs_musicDuration > 0.0;
+        self.axs_progressTrack.hidden = !progressOn;
+        if (progressOn) {
+            CGFloat trackW = barWidth - 16.0;
+            self.axs_progressTrack.frame = CGRectMake(8.0, musicH - 5.0, trackW, 3.0);
+            double fraction = self.axs_musicElapsed / self.axs_musicDuration;
+            fraction = MIN(MAX(fraction, 0.0), 1.0);
+            self.axs_progressFill.frame = CGRectMake(0.0, 0.0, trackW * fraction, 3.0);
+        }
     }
 
     // Info bar: by default a narrow vertical stack hugging one screen edge,
@@ -727,6 +918,22 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
     self.axs_infoLabel.frame = vertical
         ? CGRectMake(7.0, 5.0, infoW - 14.0, MAX(infoH - 10.0, lineH))
         : CGRectMake(8.0, 0.0, barWidth - 16.0, 26.0);
+    if (!self.axs_infoIconView.hidden && !CGRectIsEmpty(infoFrame)) {
+        // Small badge in the top-right corner of the info stack; keeping it
+        // outside the text column avoids squeezing the lines.
+        self.axs_infoIconView.frame = CGRectMake(infoW - 20.0, 3.0, 14.0, 14.0);
+    }
+    if (!self.axs_longPressMenu.hidden) {
+        CGFloat menuW = 180.0, menuH = 96.0;
+        self.axs_longPressMenu.frame = CGRectMake(
+            visible.origin.x + (width - menuW) / 2.0,
+            visible.origin.y + (visible.size.height - menuH) / 2.0, menuW, menuH);
+        CGFloat rowH = menuH / 3.0;
+        for (NSUInteger i = 0; i < self.axs_longPressMenu.subviews.count; i++) {
+            self.axs_longPressMenu.subviews[i].frame =
+                CGRectMake(8.0, i * rowH, menuW - 16.0, rowH);
+        }
+    }
 }
 
 - (void)layoutSubviews {
@@ -741,6 +948,7 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.axs_vignetteLayer.frame = content;
+    self.axs_seamLayer.frame = content;
     [CATransaction commit];
     for (CALayer *layer in self.axs_videoView.layer.sublayers) {
         if ([layer isKindOfClass:[AVPlayerLayer class]]) {
@@ -748,6 +956,20 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
         }
     }
     [self axs_reachwall_layoutOverlays:visible];
+}
+
+- (void)axs_reachwall_applyCornerRadius:(CGFloat)radius {
+    BOOL clip = radius > 0.01;
+    for (UIView *view in @[self.axs_imageView, self.axs_videoView,
+                           self.axs_blurView, self.axs_dimView]) {
+        view.layer.cornerRadius = radius;
+        view.layer.masksToBounds = clip;
+    }
+    for (CALayer *layer in @[self.axs_gradientLayer, self.axs_vignetteLayer,
+                             self.axs_seamLayer]) {
+        layer.cornerRadius = radius;
+        layer.masksToBounds = clip;
+    }
 }
 
 - (void)axs_reachwall_applyConfiguration {
@@ -765,22 +987,52 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
 
     CGFloat blur = (CGFloat)[config axs_reachwall_doubleForKey:@"effectBlur" defaultValue:0.0];
     blur = MIN(MAX(blur, 0.0), 1.0);
+    if (axsThrottleActive) blur = 0.0;
     self.axs_blurView.alpha = blur;
     self.axs_blurView.hidden = blur < 0.01;
 
     CGFloat dim = (CGFloat)[config axs_reachwall_doubleForKey:@"effectDim" defaultValue:0.0];
     dim = MIN(MAX(dim, 0.0), 0.8);
+    if (axsThrottleActive) dim = 0.0;
     self.axs_dimView.alpha = dim;
     self.axs_dimView.hidden = dim < 0.01;
 
-    BOOL vignetteOn = [config axs_reachwall_boolForKey:@"effectVignette" defaultValue:NO];
+    BOOL vignetteOn = [config axs_reachwall_boolForKey:@"effectVignette" defaultValue:NO]
+                      && !axsThrottleActive;
     self.axs_vignetteLayer.opacity = vignetteOn ? 1.0 : 0.0;
+    BOOL seamOn = [config axs_reachwall_boolForKey:@"effectSeamBlend" defaultValue:NO]
+                  && !axsThrottleActive;
+    self.axs_seamLayer.opacity = seamOn ? 1.0 : 0.0;
+
+    CGFloat radius = (CGFloat)[config axs_reachwall_doubleForKey:@"wallpaperCornerRadius"
+                                                    defaultValue:0.0];
+    [self axs_reachwall_applyCornerRadius:MIN(MAX(radius, 0.0), 40.0)];
 
     BOOL vertical = [config axs_reachwall_boolForKey:@"infoVertical" defaultValue:YES];
+    CGFloat fontSize = (CGFloat)[config axs_reachwall_doubleForKey:@"infoFontSize"
+                                                      defaultValue:11.5];
+    fontSize = MIN(MAX(fontSize, 9.0), 18.0);
     self.axs_infoLabel.numberOfLines = vertical ? 0 : 1;
     self.axs_infoLabel.textAlignment = vertical ? NSTextAlignmentLeft : NSTextAlignmentCenter;
-    self.axs_infoLabel.font = [UIFont systemFontOfSize:vertical ? 11.5 : 12.0
-                                                  weight:UIFontWeightSemibold];
+    self.axs_infoLabel.font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
+
+    UIColor *textColor = axs_reachwall_colorFromHex(
+        [config axs_reachwall_stringForKey:@"infoTextColor" defaultValue:@"#FFFFFF"]);
+    CGFloat opacity = (CGFloat)[config axs_reachwall_doubleForKey:@"infoOpacity"
+                                                     defaultValue:1.0];
+    opacity = MIN(MAX(opacity, 0.3), 1.0);
+    self.axs_infoLabel.textColor = [textColor colorWithAlphaComponent:opacity];
+    self.axs_infoIconView.tintColor = [textColor colorWithAlphaComponent:opacity];
+    BOOL iconOn = [config axs_reachwall_boolForKey:@"infoIconEnabled" defaultValue:NO];
+    NSString *iconName = [config axs_reachwall_stringForKey:@"infoIconName"
+                                               defaultValue:@"waveform.path.ecg"];
+    if (iconName.length == 0) iconName = @"waveform.path.ecg";
+    if (![self.axs_infoIconView.accessibilityHint isEqualToString:iconName]) {
+        self.axs_infoIconView.image = [UIImage systemImageNamed:iconName]
+                                      ?: [UIImage systemImageNamed:@"waveform.path.ecg"];
+        self.axs_infoIconView.accessibilityHint = iconName;
+    }
+    self.axs_infoIconView.hidden = !iconOn;
 
     BOOL showInfo = [config axs_reachwall_boolForKey:@"showInfoBar" defaultValue:YES];
     self.axs_infoBar.hidden = !showInfo;
@@ -789,7 +1041,10 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
     self.axs_musicControlsEnabled = [config axs_reachwall_boolForKey:@"showMusicControls"
                                                        defaultValue:YES];
     self.axs_quickBar.hidden = ![config axs_reachwall_boolForKey:@"showQuickLaunch" defaultValue:NO];
+    self.axs_progressTrack.hidden = ![config axs_reachwall_boolForKey:@"showMusicProgress"
+                                                         defaultValue:YES];
 
+    [self axs_reachwall_showLongPressMenu:NO];
     [self axs_reachwall_updateInfoBar];
     [self setNeedsLayout];
 }
@@ -829,6 +1084,17 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
     if ([config axs_reachwall_boolForKey:@"infoThermal" defaultValue:NO]) {
         [parts addObject:self.axs_thermalText ?: axs_reachwall_thermalText()];
     }
+    // These three are refreshed on a slower cadence by the timer, so appending
+    // them here costs no syscalls on every label update.
+    if ([config axs_reachwall_boolForKey:@"infoMemory" defaultValue:NO] && self.axs_memoryText) {
+        [parts addObject:self.axs_memoryText];
+    }
+    if ([config axs_reachwall_boolForKey:@"infoStorage" defaultValue:NO] && self.axs_storageText) {
+        [parts addObject:self.axs_storageText];
+    }
+    if ([config axs_reachwall_boolForKey:@"infoCarrier" defaultValue:NO] && self.axs_carrierText) {
+        [parts addObject:self.axs_carrierText];
+    }
     NSString *custom = [config axs_reachwall_stringForKey:@"infoCustomText" defaultValue:@""];
     if (custom.length > 0) [parts addObject:custom];
 
@@ -848,6 +1114,7 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
 
 - (void)axs_reachwall_updateMusic:(nullable NSDictionary *)info {
     AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    BOOL changed = NO;
     NSString *title = info[@"kMRMediaRemoteNowPlayingInfoTitle"];
     NSString *artist = info[@"kMRMediaRemoteNowPlayingInfoArtist"];
     if (![title isKindOfClass:[NSString class]]) title = nil;
@@ -856,6 +1123,17 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
     id rate = info[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"];
     BOOL playing = [rate isKindOfClass:[NSNumber class]] && [rate doubleValue] > 0.01;
     [self axs_reachwall_setMusicPlaying:playing];
+
+    id duration = info[@"kMRMediaRemoteNowPlayingInfoDuration"];
+    id elapsed = info[@"kMRMediaRemoteNowPlayingInfoElapsedTime"];
+    double newDuration = [duration isKindOfClass:[NSNumber class]] ? [duration doubleValue] : 0.0;
+    double newElapsed = [elapsed isKindOfClass:[NSNumber class]] ? [elapsed doubleValue] : 0.0;
+    if (!isfinite(newDuration) || newDuration < 0.0) newDuration = 0.0;
+    if (!isfinite(newElapsed) || newElapsed < 0.0) newElapsed = 0.0;
+    if (fabs(self.axs_musicDuration - newDuration) > 0.5 ||
+        fabs(self.axs_musicElapsed - newElapsed) > 0.5) changed = YES;
+    self.axs_musicDuration = newDuration;
+    self.axs_musicElapsed = newElapsed;
 
     // Artwork decoding is the single most expensive part of a refresh. Only do
     // it when the bytes actually changed (same track keeps the same image).
@@ -871,7 +1149,6 @@ static UIView *axs_reachwall_roundButton(NSString *symbol, UIImageView **outIcon
 
     NSString *displayTitle = title.length > 0 ? title : @"未在播放";
     NSString *displayArtist = artist ?: @"";
-    BOOL changed = NO;
     if (![self.axs_musicTitleLabel.text isEqualToString:displayTitle]) {
         self.axs_musicTitleLabel.text = displayTitle;
         changed = YES;
@@ -931,6 +1208,10 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 @property (nonatomic, assign) NSTimeInterval lastTapTime;
 @property (nonatomic, assign) CGPoint lastTapPoint;
 @property (nonatomic, assign) NSUInteger tapGeneration;
+@property (nonatomic, assign) NSTimeInterval gestureStartTime;
+@property (nonatomic, assign) BOOL gestureDidSwipe;
+@property (nonatomic, assign) BOOL gestureLongPressShown;
+@property (nonatomic, assign) BOOL parallaxRunning;
 - (void)axs_reachwall_loadSystemWallpaper;
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path;
 - (void)axs_reachwall_loadVideoFromPath:(NSString *)path;
@@ -954,6 +1235,13 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 - (void)axs_reachwall_performMusicCommand:(NSInteger)index;
 - (void)axs_reachwall_handleTapAt:(CGPoint)point;
 - (void)axs_reachwall_refreshFeatureFlags;
+- (void)axs_reachwall_evaluateThrottle;
+- (void)axs_reachwall_writeStatusNow;
+- (nullable NSString *)axs_reachwall_scenarioMediaPath;
+- (void)axs_reachwall_applyParallax;
+- (void)axs_reachwall_stopParallax;
+- (void)axs_reachwall_previousWallpaper;
+- (void)axs_reachwall_performLongPressAction:(NSInteger)index;
 @end
 
 @implementation AxsReachWallOverlayController
@@ -994,9 +1282,12 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         [config axs_reachwall_boolForKey:@"doubleTapToNext" defaultValue:NO] ||
         [config axs_reachwall_boolForKey:@"slideForBrightness" defaultValue:NO] ||
         [config axs_reachwall_boolForKey:@"showQuickLaunch" defaultValue:NO] ||
+        [config axs_reachwall_boolForKey:@"swipeToNext" defaultValue:NO] ||
+        [config axs_reachwall_boolForKey:@"longPressMenu" defaultValue:NO] ||
         [config axs_reachwall_boolForKey:@"showMusicControls" defaultValue:YES];
     axsLowPowerMode = lowPower;
     axsInteractionsActive = interactions;
+    axsHapticEnabled = [config axs_reachwall_boolForKey:@"hapticEnabled" defaultValue:YES];
     axsDiagnosticsEnabled = [config axs_reachwall_boolForKey:@"diagnosticsEnabled" defaultValue:NO];
 }
 
@@ -1049,6 +1340,150 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         }
     }
     [self axs_reachwall_refreshMusic];
+    [self axs_reachwall_applyParallax];
+    [self axs_reachwall_evaluateThrottle];
+    [self axs_reachwall_writeStatusNow];
+}
+
+#pragma mark - Automation, scenarios, parallax and status
+
+- (void)axs_reachwall_writeStatusNow {
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    NSString *directory = axs_reachwall_customWallpaperDirectory();
+    NSMutableDictionary *status = [NSMutableDictionary dictionary];
+    status[@"loaded"] = @(YES);
+    status[@"active"] = @(self.isActive);
+    status[@"mediaPath"] = [self axs_reachwall_currentMediaPath] ?: @"";
+    status[@"cpuText"] = container.axs_cpuText ?: @"";
+    status[@"thermalText"] = container.axs_thermalText ?: @"";
+    status[@"throttled"] = @(axsThrottleActive);
+    status[@"logPath"] = [directory stringByAppendingPathComponent:@"diagnostics.log"];
+    status[@"updated"] = [NSDate date];
+    axs_reachwall_writeStatus(status);
+}
+
+// Checked every few timer ticks, not on every event. Both the HID temperature
+// read and the battery value are cheap, and the client/services are cached.
+- (void)axs_reachwall_evaluateThrottle {
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    if (![config axs_reachwall_boolForKey:@"autoThrottleEnabled" defaultValue:NO]) {
+        if (axsThrottleActive) {
+            axsThrottleActive = NO;
+            [self axs_reachwall_startTimers];
+            [_wallpaperContainer axs_reachwall_applyConfiguration];
+            [self axs_reachwall_loadCurrentWallpaper];
+            [self axs_reachwall_writeStatusNow];
+            AXSLog(@"throttle: off");
+        }
+        return;
+    }
+    double thermalLimit = [config axs_reachwall_doubleForKey:@"thermalThreshold" defaultValue:40.0];
+    if (thermalLimit < 30.0 || thermalLimit > 60.0) thermalLimit = 40.0;
+    double batteryLimit = [config axs_reachwall_doubleForKey:@"batteryThreshold" defaultValue:20.0];
+    if (batteryLimit < 5.0 || batteryLimit > 50.0) batteryLimit = 20.0;
+    double celsius = axs_reachwall_temperatureCelsius();
+    UIDevice *device = [UIDevice currentDevice];
+    if (!device.batteryMonitoringEnabled) device.batteryMonitoringEnabled = YES;
+    CGFloat level = device.batteryLevel;
+    BOOL shouldThrottle = (isfinite(celsius) && celsius > thermalLimit) ||
+                          (level >= 0.0 && level * 100.0 < batteryLimit);
+    if (shouldThrottle == axsThrottleActive) return;
+    axsThrottleActive = shouldThrottle;
+    [self axs_reachwall_startTimers];
+    [_wallpaperContainer axs_reachwall_applyConfiguration];
+    [self axs_reachwall_applyParallax];
+    [self axs_reachwall_loadCurrentWallpaper];
+    [self axs_reachwall_writeStatusNow];
+    AXSLog(@"throttle: %d temp=%.1f battery=%.0f", axsThrottleActive, celsius, level * 100.0);
+}
+
+- (nullable NSString *)axs_reachwall_scenarioMediaPath {
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    if (![config axs_reachwall_boolForKey:@"scenarioEnabled" defaultValue:NO]) return nil;
+    BOOL day = YES;
+    if ([config axs_reachwall_boolForKey:@"scenarioMode" defaultValue:NO]) {
+        UIDevice *device = [UIDevice currentDevice];
+        if (!device.batteryMonitoringEnabled) device.batteryMonitoringEnabled = YES;
+        UIDeviceBatteryState state = device.batteryState;
+        day = (state == UIDeviceBatteryStateCharging || state == UIDeviceBatteryStateFull);
+    } else {
+        NSInteger hour = [[NSCalendar currentCalendar] component:NSCalendarUnitHour
+                                                         fromDate:[NSDate date]];
+        NSInteger start = (NSInteger)[config axs_reachwall_doubleForKey:@"scenarioDayHour"
+                                                            defaultValue:7.0];
+        if (start < 0 || start > 23) start = 7;
+        day = ((hour - start + 24) % 24) < 12;
+    }
+    NSString *key = day ? @"scenarioDayPath" : @"scenarioNightPath";
+    NSString *path = [config axs_reachwall_stringForKey:key defaultValue:@""];
+    if (path.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:path]) return nil;
+    return path;
+}
+
+- (void)axs_reachwall_stopParallax {
+    if (!self.parallaxRunning) return;
+    self.parallaxRunning = NO;
+    UIImageView *imageView = _wallpaperContainer.axs_imageView;
+    [imageView.layer removeAllAnimations];
+    imageView.transform = CGAffineTransformIdentity;
+}
+
+- (void)axs_reachwall_applyParallax {
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    if (!container) return;
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    BOOL enabled = [config axs_reachwall_boolForKey:@"parallaxEnabled" defaultValue:NO]
+                   && !axsLowPowerMode && !axsThrottleActive && self.isActive
+                   && !container.axs_imageView.hidden;
+    if (!enabled) {
+        [self axs_reachwall_stopParallax];
+        return;
+    }
+    if (self.parallaxRunning) return;
+    self.parallaxRunning = YES;
+    // Compositor-driven, no per-frame main-thread work. Disabled in low power
+    // mode and while throttled so it cannot reintroduce the heat problem.
+    UIImageView *imageView = container.axs_imageView;
+    [UIView animateWithDuration:18.0 delay:0.0
+        options:UIViewAnimationOptionCurveLinear | UIViewAnimationOptionAutoreverse |
+                UIViewAnimationOptionRepeat | UIViewAnimationOptionAllowUserInteraction
+        animations:^{ imageView.transform = CGAffineTransformMakeScale(1.08, 1.08); }
+        completion:nil];
+}
+
+- (void)axs_reachwall_previousWallpaper {
+    NSArray<NSString *> *playlist = [self axs_reachwall_playlist];
+    if (playlist.count < 2) {
+        AXSLog(@"gesture: previous wallpaper (only one media file)");
+        return;
+    }
+    self.playlistIndex = (self.playlistIndex + playlist.count - 1) % playlist.count;
+    self.lastSlideshowSwitch = [NSDate date];
+    [self axs_reachwall_loadCurrentWallpaper];
+    AXSLog(@"gesture: previous wallpaper");
+}
+
+- (void)axs_reachwall_performLongPressAction:(NSInteger)index {
+    axs_reachwall_haptic();
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    switch (index) {
+        case 0:
+            [self axs_reachwall_nextWallpaper];
+            break;
+        case 1:
+            self.player.muted = !self.player.muted;
+            break;
+        case 2: {
+            CGFloat next = container.axs_blurView.alpha > 0.01 ? 0.0 : 0.6;
+            container.axs_blurView.alpha = next;
+            container.axs_blurView.hidden = next < 0.01;
+            break;
+        }
+        default:
+            break;
+    }
+    [container axs_reachwall_showLongPressMenu:NO];
+    AXSLog(@"long press action: %ld", (long)index);
 }
 
 // _topWallpaperEffectView is the SBWallpaperEffectView iOS uses for the
@@ -1152,6 +1587,8 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
             [self axs_reachwall_loadCurrentWallpaper];
             [self axs_reachwall_startTimers];
             [self axs_reachwall_refreshMusic];
+            [self axs_reachwall_writeStatusNow];
+            [self axs_reachwall_applyParallax];
         }
     } @catch (NSException *exception) {
         AXSLog(@"activate exception: %@ %@", exception.name, exception.reason);
@@ -1186,7 +1623,9 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         self.active = NO;
         self.requestGeneration += 1;
         [self axs_reachwall_stopTimers];
+        [self axs_reachwall_stopParallax];
         [self axs_reachwall_stopVideo];
+        [_wallpaperContainer axs_reachwall_showLongPressMenu:NO];
         axs_reachwall_invalidateGeometry();
         AxsReachWallWallpaperContainer *container = _wallpaperContainer;
         container.axs_imageView.image = nil;
@@ -1197,6 +1636,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         }
         self.pinConstraints = nil;
         [container removeFromSuperview];
+        [self axs_reachwall_writeStatusNow];
         AXSLog(@"deactivate");
     } @catch (NSException *exception) {
         AXSLog(@"deactivate exception: %@ %@", exception.name, exception.reason);
@@ -1204,6 +1644,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 }
 
 - (void)axs_reachwall_stopVideo {
+    [self axs_reachwall_stopParallax];
     [self.player pause];
     [self.playerLayer removeFromSuperlayer];
     self.playerLayer = nil;
@@ -1218,7 +1659,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     self.refreshTick = 0;
     self.lastNetworkBytes = axs_reachwall_networkBytes();
     self.lastSlideshowSwitch = [NSDate date];
-    NSTimeInterval interval = axsLowPowerMode ? 2.0 : 1.0;
+    NSTimeInterval interval = axsThrottleActive ? 4.0 : (axsLowPowerMode ? 2.0 : 1.0);
     __weak typeof(self) weakSelf = self;
     self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:interval repeats:YES
                                                         block:^(NSTimer *timer) {
@@ -1238,6 +1679,17 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     self.refreshTick += 1;
     AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
     AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+
+    // Slower cadence for the syscall-backed metrics and the throttle check.
+    if (self.refreshTick % 5 == 0) {
+        if ([config axs_reachwall_boolForKey:@"infoMemory" defaultValue:NO])
+            container.axs_memoryText = axs_reachwall_freeMemoryText();
+        if ([config axs_reachwall_boolForKey:@"infoStorage" defaultValue:NO])
+            container.axs_storageText = axs_reachwall_freeStorageText();
+        if ([config axs_reachwall_boolForKey:@"infoCarrier" defaultValue:NO])
+            container.axs_carrierText = axs_reachwall_networkTypeText();
+        [self axs_reachwall_evaluateThrottle];
+    }
 
     BOOL showInfo = [config axs_reachwall_boolForKey:@"showInfoBar" defaultValue:YES];
     // Skip the getifaddrs syscall entirely when the speed item is not shown.
@@ -1270,6 +1722,15 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
         container.axs_thermalText = nil;
     }
     if (showInfo) [container axs_reachwall_updateInfoBar];
+
+    // Advance the progress bar locally; NowPlaying itself is polled slowly.
+    if ([config axs_reachwall_boolForKey:@"showMusicProgress" defaultValue:YES] &&
+        container.axs_musicDuration > 0.0 && !container.axs_musicBar.hidden) {
+        container.axs_musicElapsed += axsThrottleActive ? 4.0 : (axsLowPowerMode ? 2.0 : 1.0);
+        container.axs_musicElapsed = MIN(container.axs_musicElapsed, container.axs_musicDuration);
+        [container setNeedsLayout];
+    }
+    if (self.refreshTick % 10 == 0) [self axs_reachwall_writeStatusNow];
 
     // Low power: poll NowPlaying every 6s (2s timer * 3). Music control taps
     // trigger an explicit refresh, so button feedback stays immediate.
@@ -1341,10 +1802,14 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     CGRect visible = [container axs_reachwall_visibleRect];
     AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
     BOOL slideEnabled = [config axs_reachwall_boolForKey:@"slideForBrightness" defaultValue:NO];
+    BOOL swipeEnabled = [config axs_reachwall_boolForKey:@"swipeToNext" defaultValue:NO];
+    BOOL longPressEnabled = [config axs_reachwall_boolForKey:@"longPressMenu" defaultValue:NO];
 
     @try {
         for (UITouch *touch in event.allTouches) {
-            if (touch.phase == UITouchPhaseStationary) continue;
+            // Stationary touches are only observed while the long-press menu
+            // feature is on; otherwise skip them on this hot path.
+            if (touch.phase == UITouchPhaseStationary && !longPressEnabled) continue;
             UIWindow *touchWindow = touch.window;
             if (!touchWindow) continue;
             CGPoint local = [touch locationInView:touchWindow];
@@ -1355,9 +1820,24 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 
             if (touch.phase == UITouchPhaseBegan) {
                 self.gestureStart = point;
+                self.gestureStartTime = event.timestamp;
                 self.brightnessStart = UIScreen.mainScreen.brightness;
                 self.gestureDidSlide = NO;
+                self.gestureDidSwipe = NO;
+                self.gestureLongPressShown = NO;
                 self.gestureOnButton = NO;
+
+                NSInteger menuIndex = [container axs_reachwall_longPressIndexAtPoint:point];
+                if (menuIndex >= 0) {
+                    self.gestureOnButton = YES;
+                    [self axs_reachwall_performLongPressAction:menuIndex];
+                    continue;
+                }
+                if (!container.axs_longPressMenu.hidden) {
+                    [container axs_reachwall_showLongPressMenu:NO];
+                    self.gestureOnButton = YES;
+                    continue;
+                }
                 NSInteger music = [container axs_reachwall_musicControlIndexAtPoint:point];
                 if (music >= 0) {
                     self.gestureOnButton = YES;
@@ -1371,9 +1851,23 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
                     [container axs_reachwall_setQuickIndexHighlighted:quick];
                     [self axs_reachwall_performQuickAction:quick];
                 }
+            } else if (touch.phase == UITouchPhaseStationary) {
+                if (longPressEnabled && !self.gestureOnButton && !self.gestureDidSlide &&
+                    !self.gestureDidSwipe && !self.gestureLongPressShown &&
+                    event.timestamp - self.gestureStartTime > 0.6) {
+                    self.gestureLongPressShown = YES;
+                    [container axs_reachwall_showLongPressMenu:YES];
+                    axs_reachwall_haptic();
+                }
             } else if (touch.phase == UITouchPhaseMoved) {
-                if (self.gestureOnButton || !slideEnabled) continue;
+                if (self.gestureOnButton || self.gestureLongPressShown) continue;
+                CGFloat dx = point.x - self.gestureStart.x;
                 CGFloat dy = point.y - self.gestureStart.y;
+                if (swipeEnabled && fabs(dx) > 60.0 && fabs(dx) > fabs(dy) * 1.3) {
+                    self.gestureDidSwipe = YES;
+                    continue;
+                }
+                if (!slideEnabled) continue;
                 if (fabs(dy) > 16.0) {
                     self.gestureDidSlide = YES;
                     CGFloat height = MAX(visible.size.height, 1.0);
@@ -1383,7 +1877,14 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
             } else if (touch.phase == UITouchPhaseEnded || touch.phase == UITouchPhaseCancelled) {
                 [container axs_reachwall_setQuickIndexHighlighted:-1];
                 [container axs_reachwall_setMusicControlHighlighted:-1];
-                if (self.gestureOnButton || self.gestureDidSlide) continue;
+                if (self.gestureDidSwipe && touch.phase == UITouchPhaseEnded) {
+                    axs_reachwall_haptic();
+                    if (point.x - self.gestureStart.x > 0) [self axs_reachwall_previousWallpaper];
+                    else [self axs_reachwall_nextWallpaper];
+                    continue;
+                }
+                if (!container.axs_longPressMenu.hidden) self.gestureOnButton = YES;
+                if (self.gestureOnButton || self.gestureDidSlide || self.gestureLongPressShown) continue;
                 [self axs_reachwall_handleTapAt:point];
             }
         }
@@ -1435,6 +1936,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 }
 
 - (void)axs_reachwall_performMusicCommand:(NSInteger)index {
+    axs_reachwall_haptic();
     // 5 = PreviousTrack, 2 = TogglePlayPause, 4 = NextTrack.
     unsigned int command = 2;
     if (index == 0) command = 5;
@@ -1452,6 +1954,31 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 
 - (void)axs_reachwall_performQuickAction:(NSInteger)index {
     AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    NSString *list = [config axs_reachwall_stringForKey:@"quickActions" defaultValue:@""];
+    if (list.length > 0) {
+        NSMutableArray<NSString *> *schemes = [NSMutableArray array];
+        for (NSString *part in [list componentsSeparatedByString:@","]) {
+            NSString *trimmed = [part stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length > 0) [schemes addObject:trimmed];
+            if (schemes.count >= 4) break;
+        }
+        if (index >= 0 && index < (NSInteger)schemes.count) {
+            NSURL *url = [NSURL URLWithString:schemes[index]];
+            if (url) {
+                axs_reachwall_haptic();
+                @try {
+                    [[UIApplication sharedApplication] openURL:url options:@{}
+                                             completionHandler:nil];
+                } @catch (__unused NSException *exception) {
+                }
+                AXSLog(@"quick action: open %@", schemes[index]);
+            }
+            return;
+        }
+    }
+    axs_reachwall_haptic();
     switch (index) {
         case 0:
             if (self.player.rate > 0) [self.player pause];
@@ -1485,6 +2012,9 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     for (NSString *fileName in [[NSFileManager defaultManager]
                                 contentsOfDirectoryAtPath:directory error:NULL]) {
         if (axs_reachwall_mediaTypeForPath(fileName) == AxsReachWallMediaTypeNone) continue;
+        // Day/night scenario media are addressed by their own preference keys,
+        // so they must not leak into the slideshow playlist.
+        if ([fileName hasPrefix:@"day_"] || [fileName hasPrefix:@"night_"]) continue;
         [paths addObject:[directory stringByAppendingPathComponent:fileName]];
     }
     [paths sortUsingSelector:@selector(compare:)];
@@ -1493,6 +2023,8 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 }
 
 - (NSString *)axs_reachwall_currentMediaPath {
+    NSString *scenario = [self axs_reachwall_scenarioMediaPath];
+    if (scenario.length > 0) return scenario;
     AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
     NSString *custom = [config axs_reachwall_customWallpaperPathValue];
     if (custom.length == 0) return nil;
@@ -1510,6 +2042,11 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     if (path.length > 0) {
         AxsReachWallMediaType type = axs_reachwall_mediaTypeForPath(path);
         AXSLog(@"load media type=%lu path=%@", (unsigned long)type, path.lastPathComponent);
+        if (type == AxsReachWallMediaTypeVideo && axsThrottleActive) {
+            AXSLog(@"load media: video suppressed by thermal/battery throttle");
+            [self axs_reachwall_loadSystemWallpaper];
+            return;
+        }
         if (type == AxsReachWallMediaTypeVideo) {
             [self axs_reachwall_loadVideoFromPath:path];
         } else {
@@ -1570,6 +2107,7 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     container.axs_videoView.hidden = YES;
     AXSLog(@"showImage: %@ frame=%@", image ? @"ok" : @"nil",
            NSStringFromCGRect(container.axs_imageView.frame));
+    [self axs_reachwall_applyParallax];
 }
 
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path {
