@@ -2,7 +2,32 @@
 
 #import "AxsReachWallConfig.h"
 #import "AxsReachWallOverlayController.h"
+#import "AxsReachWallPaths.h"
 #import "AxsReachWallPrivate.h"
+
+// Append-only diagnostics, mirrored to a file Filza can read. Kept free of
+// UIKit so it is safe to call from the tweak constructor.
+static void axs_reachwall_appendLog(NSString *message) {
+    @try {
+        NSString *dir = axs_reachwall_customWallpaperDirectory();
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                               withIntermediateDirectories:YES
+                                                 attributes:nil
+                                                      error:NULL];
+        NSString *path = [dir stringByAppendingPathComponent:@"diagnostics.log"];
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], message];
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (handle) {
+            [handle seekToEndOfFile];
+            [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+            [handle closeFile];
+        } else {
+            [line writeToFile:path atomically:YES
+                      encoding:NSUTF8StringEncoding error:NULL];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+}
 
 static UIView *axs_reachwall_findBackgroundViewInView(UIView *root, Class cls) {
     if (![root isKindOfClass:[UIView class]]) return nil;
@@ -160,6 +185,10 @@ static void axs_reachwall_update(BOOL active) {
 
 %end
 
-// No %ctor is defined on purpose: creating a UIView-backed singleton while the
-// dylib loads can crash SpringBoard and drop the device into Safe Mode. The
-// overlay is initialised lazily on first hook use instead.
+// Constructor does Foundation-only work: creating UIKit objects here can crash
+// SpringBoard and drop the device into Safe Mode. This line proves whether the
+// tweak dylib was actually loaded/injected at all.
+%ctor {
+    NSLog(@"[ReachWall] tweak dylib loaded (ctor)");
+    axs_reachwall_appendLog(@"tweak dylib loaded (ctor)");
+}
