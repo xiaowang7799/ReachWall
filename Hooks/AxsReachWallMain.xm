@@ -4,11 +4,51 @@
 #import "AxsReachWallOverlayController.h"
 #import "AxsReachWallPrivate.h"
 
-static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
+static UIView *axs_reachwall_findBackgroundViewInView(UIView *root, Class cls) {
+    if (![root isKindOfClass:[UIView class]]) return nil;
+    if ([root isKindOfClass:cls]) return root;
+    for (UIView *subview in root.subviews) {
+        UIView *found = axs_reachwall_findBackgroundViewInView(subview, cls);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// Late fallback for firmwares where the appearance/layout hooks do not fire.
+static UIView *axs_reachwall_findBackgroundView(void) {
+    Class cls = NSClassFromString(@"SBReachabilityBackgroundView");
+    if (!cls) return nil;
+    UIApplication *app = [UIApplication sharedApplication];
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            UIView *found = axs_reachwall_findBackgroundViewInView(window, cls);
+            if (found) return found;
+        }
+    }
+    return nil;
+}
+
+static void axs_reachwall_update(BOOL active) {
     void (^update)(void) = ^{
         @try {
-            BOOL shouldActivate = active && [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_isEnabled];
-            [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_setActive:shouldActivate manager:manager];
+            if (!active) {
+                [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_deactivate];
+                return;
+            }
+            // The background view hooks below normally activate first. This is
+            // only a delayed safety net if none of them ran on this firmware.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try {
+                    UIView *background = axs_reachwall_findBackgroundView();
+                    if (background) {
+                        [[AxsReachWallOverlayController axs_reachwall_shared]
+                            axs_reachwall_activateWithBackgroundView:background];
+                    }
+                } @catch (__unused NSException *exception) {
+                }
+            });
         } @catch (__unused NSException *exception) {
             // A tweak exception must never reach SpringBoard: that is what
             // drops the device into Safe Mode.
@@ -23,9 +63,8 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
 
 // SBWallpaperController's only way to obtain the original wallpaper image on
 // iOS 14/17 is the SBWallpaperServerDelegate callback. Observe it and cache the
-// raw data so the overlay can show the system wallpaper without a server ref.
-// The cache is a class method and does not create the overlay singleton: this
-// hook can run before UIKit is ready during SpringBoard startup.
+// raw data. The cache is a class method and does not create the overlay
+// singleton: this hook can run before UIKit is ready during SpringBoard startup.
 %hook SBWallpaperController
 
 - (void)wallpaperServer:(id)server fetchOriginalImageDataForVariant:(NSInteger)variant
@@ -44,19 +83,19 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
 
 %end
 
-// The upper half of the reachability UI is owned by
-// SBReachabilityBackgroundView, specifically its _topWallpaperEffectView.
-// Attach our wallpaper container there so it occupies the upper half.
+// The upper half of Reachability is drawn by _topWallpaperEffectView inside
+// SBReachabilityBackgroundView. Attach there (verified by ReachPlayer-style
+// tweaks) instead of creating our own window or guessing from the window list.
 %hook SBReachabilityBackgroundViewController
 
 - (void)viewWillAppear:(BOOL)animated {
     %orig(animated);
+    UIView *view = self.view;
+    if (![view isKindOfClass:[UIView class]]) return;
     void (^attach)(void) = ^{
         @try {
-            // The Reachability window/background is now present: activate the
-            // overlay from here too, independent of the manager callback.
             [[AxsReachWallOverlayController axs_reachwall_shared]
-                axs_reachwall_setActive:YES manager:nil];
+                axs_reachwall_activateWithBackgroundView:view];
         } @catch (__unused NSException *exception) {
         }
     };
@@ -67,12 +106,28 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
     }
 }
 
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig(animated);
+    @try {
+        [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_deactivate];
+    } @catch (__unused NSException *exception) {
+    }
+}
+
 %end
 
-// Attach directly from the background view as well. On some iOS 17 builds the
-// view controller's appearance callback is not the reliable moment to install
-// the wallpaper, which is why the video ended up in the lower (app) area.
+// Reachability keeps adding/reordering subviews while it animates. Refreshing
+// from layoutSubviews keeps our container on top and its content aligned with
+// the translated window on every layout pass.
 %hook SBReachabilityBackgroundView
+
+- (void)layoutSubviews {
+    %orig;
+    @try {
+        [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_refreshLayout];
+    } @catch (__unused NSException *exception) {
+    }
+}
 
 - (void)didMoveToWindow {
     %orig;
@@ -80,7 +135,7 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
     void (^attach)(void) = ^{
         @try {
             [[AxsReachWallOverlayController axs_reachwall_shared]
-                axs_reachwall_setActive:YES manager:nil];
+                axs_reachwall_activateWithBackgroundView:self];
         } @catch (__unused NSException *exception) {
         }
     };
@@ -98,7 +153,7 @@ static void axs_reachwall_update(BOOL active, SBReachabilityManager *manager) {
 - (void)_updateReachabilityModeActive:(BOOL)active animated:(BOOL)animated {
     %orig(active, animated);
     @try {
-        axs_reachwall_update(active, self);
+        axs_reachwall_update(active);
     } @catch (__unused NSException *exception) {
     }
 }

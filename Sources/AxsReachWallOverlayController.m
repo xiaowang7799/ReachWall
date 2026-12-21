@@ -1,5 +1,6 @@
 #import "AxsReachWallOverlayController.h"
 
+#import <stdarg.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <AVFoundation/AVFoundation.h>
@@ -18,13 +19,63 @@ static NSMutableDictionary<NSNumber *, NSData *> *axsWallpaperDataCache;
 static dispatch_queue_t axsWallpaperCacheQueue;
 static dispatch_once_t axsWallpaperCacheOnce;
 
-// Container that keeps its image/video/gradient layers pinned to its bounds.
-// The container itself is sized by Auto Layout; its sublayers use frames, so
-// they must be refreshed whenever the container's bounds change.
+#pragma mark - Diagnostics
+
+// SpringBoard's syslog is awkward to read on-device, so mirror the handful of
+// important state changes into a plain text file Filza can open. Any failure
+// here is ignored: diagnostics must never be able to crash SpringBoard.
+static void AXSLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"[ReachWall] %@", message);
+    @try {
+        NSString *dir = axs_reachwall_customWallpaperDirectory();
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                               withIntermediateDirectories:YES
+                                                 attributes:nil
+                                                      error:NULL];
+        NSString *path = [dir stringByAppendingPathComponent:@"diagnostics.log"];
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], message];
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (handle) {
+            [handle seekToEndOfFile];
+            [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+            [handle closeFile];
+        } else {
+            [line writeToFile:path atomically:YES
+                      encoding:NSUTF8StringEncoding error:NULL];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+// Where the app's top edge ends up once Reachability is open (screen points).
+static CGFloat axs_reachwall_appTop(void) {
+    id manager = [NSClassFromString(@"SBReachabilityManager")
+                  performSelector:@selector(sharedInstance)];
+    double offset = 0;
+    if ([manager respondsToSelector:@selector(effectiveReachabilityYOffset)]) {
+        offset = (double)[(SBReachabilityManager *)manager effectiveReachabilityYOffset];
+    }
+    CGFloat height = UIScreen.mainScreen.bounds.size.height;
+    if (!isfinite(offset) || offset < 80 || offset > height - 80) {
+        offset = (double)height * 0.4;
+    }
+    return (CGFloat)offset;
+}
+
+#pragma mark - Wallpaper container
+
+// Pinned to _topWallpaperEffectView. Reachability translates its whole window
+// in a way UIKit's coordinate conversions do not see, so the content layers
+// are placed using the measured "visible top strip" instead of plain bounds.
 @interface AxsReachWallWallpaperContainer : UIView
 @property (nonatomic, strong) CAGradientLayer *axs_gradientLayer;
 @property (nonatomic, strong) UIImageView *axs_imageView;
 @property (nonatomic, strong) UIView *axs_videoView;
+- (CGRect)axs_reachwall_contentRect;
 @end
 
 @implementation AxsReachWallWallpaperContainer
@@ -35,6 +86,9 @@ static dispatch_once_t axsWallpaperCacheOnce;
         self.userInteractionEnabled = NO;
         self.accessibilityElementsHidden = YES;
         [self setIsAccessibilityElement:NO];
+        // Clip to the effect view so media never bleeds into the lower
+        // (moved-down app) half of the screen.
+        self.clipsToBounds = YES;
 
         // Gradient fallback: a soft blue tone reminiscent of a default
         // wallpaper. Always beneath the image/video layers.
@@ -70,12 +124,43 @@ static dispatch_once_t axsWallpaperCacheOnce;
     return self;
 }
 
+// Verified approach used by ReachPlayer-style tweaks: the reported position of
+// the effect view may not include the hidden Reachability window translation.
+- (CGRect)axs_reachwall_contentRect {
+    CGRect bounds = self.bounds;
+    CGFloat width = bounds.size.width;
+    if (width < 10) return bounds;
+
+    CGFloat appTop = axs_reachwall_appTop();
+    CGFloat realTop = 0;
+    UIWindow *window = self.window;
+    if (window) {
+        id<UICoordinateSpace> space = (window.screen ?: UIScreen.mainScreen).coordinateSpace;
+        CGRect reported = [self convertRect:bounds toCoordinateSpace:space];
+        BOOL unmoved = CGRectGetMaxY(reported) < appTop - 100;
+        realTop = reported.origin.y + (unmoved ? appTop : 0.0);
+    }
+    CGFloat y = -realTop;
+    CGFloat h = appTop;
+    if (!isfinite(y) || !isfinite(h) || h < 80) return bounds;
+
+    CGRect visible = CGRectMake(0.0, y, width, h);
+    // If the reported bounds and the visible strip barely overlap, the hidden
+    // translation model does not apply on this firmware: just fill the bounds.
+    CGRect intersection = CGRectIntersection(bounds, visible);
+    if (CGRectIsNull(intersection) ||
+        intersection.size.height < MIN(bounds.size.height, h) * 0.25) {
+        return bounds;
+    }
+    return visible;
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGRect bounds = self.bounds;
-    self.axs_gradientLayer.frame = bounds;
-    self.axs_imageView.frame = bounds;
-    self.axs_videoView.frame = bounds;
+    CGRect content = [self axs_reachwall_contentRect];
+    self.axs_gradientLayer.frame = content;
+    self.axs_imageView.frame = content;
+    self.axs_videoView.frame = content;
     // AVPlayerLayer is a sublayer of videoView, not a subview.
     for (CALayer *layer in self.axs_videoView.layer.sublayers) {
         if ([layer isKindOfClass:[AVPlayerLayer class]]) {
@@ -86,25 +171,25 @@ static dispatch_once_t axsWallpaperCacheOnce;
 
 @end
 
+#pragma mark - Overlay controller
+
 @interface AxsReachWallOverlayController ()
-@property (nonatomic, weak) UIView *topWallpaperEffectView;
 @property (nonatomic, strong) AxsReachWallWallpaperContainer *wallpaperContainer;
-@property (nonatomic, strong) UIWindow *axsWindow;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) AVQueuePlayer *player;
 @property (nonatomic, strong) AVPlayerLooper *playerLooper;
 @property (nonatomic, assign, getter=isActive) BOOL active;
 @property (nonatomic, assign) NSUInteger requestGeneration;
-@property (nonatomic, assign) BOOL suppressReloadOnAttach;
 - (void)axs_reachwall_loadSystemWallpaper;
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path;
 - (void)axs_reachwall_loadVideoFromPath:(NSString *)path;
 - (AxsReachWallWallpaperContainer *)axs_reachwall_ensureContainer;
-- (UIWindow *)axs_reachwall_ensureWindow;
-- (UIWindow *)axs_reachwall_findReachabilityWindow;
-- (CGFloat)axs_reachwall_reachabilityOffset;
+- (UIView *)axs_reachwall_topEffectViewIn:(UIView *)backgroundView;
 - (void)axs_reachwall_preferencesDidChange:(NSNotification *)notification;
-- (UIView *)axs_reachwall_findTopWallpaperViewInView:(UIView *)root;
+- (nullable UIImage *)axs_reachwall_liveSystemWallpaperImage;
+- (void)axs_reachwall_showImage:(nullable UIImage *)image;
+- (void)axs_reachwall_loadCurrentWallpaper;
+- (void)axs_reachwall_stopVideo;
 @end
 
 @implementation AxsReachWallOverlayController
@@ -164,69 +249,6 @@ static dispatch_once_t axsWallpaperCacheOnce;
     return _wallpaperContainer;
 }
 
-- (UIWindow *)axs_reachwall_ensureWindow {
-    if (_axsWindow) return _axsWindow;
-
-    UIApplication *app = [UIApplication sharedApplication];
-    UIWindowScene *scene = nil;
-    for (UIScene *candidate in app.connectedScenes) {
-        if ([candidate isKindOfClass:[UIWindowScene class]] &&
-            candidate.activationState == UISceneActivationStateForegroundActive) {
-            scene = (UIWindowScene *)candidate;
-            break;
-        }
-    }
-    if (!scene) {
-        for (UIScene *candidate in app.connectedScenes) {
-            if ([candidate isKindOfClass:[UIWindowScene class]]) {
-                scene = (UIWindowScene *)candidate;
-                break;
-            }
-        }
-    }
-    if (!scene) return nil;
-
-    UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
-    // Above the Reachability background window, which is opaque and would
-    // otherwise hide this window completely.
-    window.windowLevel = UIWindowLevelAlert + 100;
-    window.backgroundColor = [UIColor clearColor];
-    window.userInteractionEnabled = NO;
-    window.hidden = YES;
-    _axsWindow = window;
-    return window;
-}
-
-- (UIWindow *)axs_reachwall_findReachabilityWindow {
-    UIApplication *app = [UIApplication sharedApplication];
-    Class reachClass = NSClassFromString(@"SBReachabilityWindow");
-    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-    for (UIScene *scene in app.connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-            [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
-        }
-    }
-    for (UIWindow *window in windows) {
-        if ((reachClass && [window isKindOfClass:reachClass]) ||
-            [NSStringFromClass(window.class) containsString:@"Reachability"]) {
-            return window;
-        }
-    }
-    return nil;
-}
-
-- (CGFloat)axs_reachwall_reachabilityOffset {
-    SBReachabilityManager *manager = (SBReachabilityManager *)
-        [NSClassFromString(@"SBReachabilityManager") performSelector:@selector(sharedInstance)];
-    CGFloat offset = 0;
-    if ([manager respondsToSelector:@selector(effectiveReachabilityYOffset)]) {
-        offset = (CGFloat)[manager effectiveReachabilityYOffset];
-    }
-    CGFloat height = UIScreen.mainScreen.bounds.size.height;
-    if (offset < 80 || offset > height - 80) offset = height * 0.4;
-    return offset;
-}
-
 - (void)axs_reachwall_preferencesDidChange:(NSNotification *)notification {
     if (![NSThread isMainThread]) {
         __weak typeof(self) weakSelf = self;
@@ -238,110 +260,119 @@ static dispatch_once_t axsWallpaperCacheOnce;
     self.player.muted = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_isVideoMuted];
 }
 
-#pragma mark - Attachment to the upper-half wallpaper view
+// _topWallpaperEffectView is the SBWallpaperEffectView iOS uses for the
+// exposed upper area. Falls back to the wallpaper container view or the
+// background view itself if the ivar moved in a future firmware.
+- (UIView *)axs_reachwall_topEffectViewIn:(UIView *)backgroundView {
+    if (![backgroundView isKindOfClass:[UIView class]]) return nil;
+    NSArray<NSString *> *names = @[@"_topWallpaperEffectView", @"_wallpaperContainerView"];
+    for (NSString *name in names) {
+        Ivar ivar = class_getInstanceVariable(object_getClass(backgroundView),
+                                              name.UTF8String);
+        if (!ivar) continue;
+        id candidate = object_getIvar(backgroundView, ivar);
+        if ([candidate isKindOfClass:[UIView class]]) return candidate;
+    }
+    return backgroundView;
+}
 
-- (void)axs_reachwall_attachToBackgroundView:(UIView *)backgroundView {
+#pragma mark - Lifecycle
+
+- (void)axs_reachwall_activateWithBackgroundView:(UIView *)backgroundView {
     if (![NSThread isMainThread]) {
         UIView *view = backgroundView;
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf axs_reachwall_attachToBackgroundView:view];
+            [weakSelf axs_reachwall_activateWithBackgroundView:view];
         });
         return;
     }
     if (![backgroundView isKindOfClass:[UIView class]]) return;
-    // Once the dedicated top-area window exists, never move the container back
-    // into a private Reachability view.
-    if (_axsWindow) return;
 
     @try {
-        // The upper half of the reachability UI is _topWallpaperEffectView
-        // inside SBReachabilityBackgroundView. object_getIvar does not throw
-        // when the ivar is missing, unlike KVC valueForKey:.
-        UIView *topView = nil;
-        Ivar ivar = class_getInstanceVariable(object_getClass(backgroundView), "_topWallpaperEffectView");
-        id candidate = ivar ? object_getIvar(backgroundView, ivar) : nil;
-        if ([candidate isKindOfClass:[UIView class]]) topView = candidate;
-        if (![topView isKindOfClass:[UIView class]]) topView = backgroundView;
-        self.topWallpaperEffectView = topView;
+        if (![[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_isEnabled]) {
+            [self axs_reachwall_deactivate];
+            return;
+        }
 
+        UIView *topView = [self axs_reachwall_topEffectViewIn:backgroundView];
         AxsReachWallWallpaperContainer *container = [self axs_reachwall_ensureContainer];
-        [NSLayoutConstraint deactivateConstraints:container.constraints];
+        BOOL alreadyShowing = self.isActive && container.superview;
+        self.active = YES;
+        if (!alreadyShowing) self.requestGeneration += 1;
+
+        CGRect targetFrame = topView.bounds;
+        if (CGRectIsEmpty(targetFrame) || targetFrame.size.width < 10) {
+            targetFrame = backgroundView.bounds;
+        }
+        if (CGRectIsEmpty(targetFrame) || targetFrame.size.width < 10) {
+            targetFrame = UIScreen.mainScreen.bounds;
+        }
         if (container.superview != topView) {
             [container removeFromSuperview];
+            container.frame = targetFrame;
+            container.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                         UIViewAutoresizingFlexibleHeight;
             [topView addSubview:container];
+        } else {
+            container.frame = targetFrame;
         }
         [topView bringSubviewToFront:container];
-
-        // Pin the container to all four edges so it tracks the effect view's
-        // size through rotations and reachability transitions.
-        container.translatesAutoresizingMaskIntoConstraints = NO;
-        [NSLayoutConstraint activateConstraints:@[
-            [container.topAnchor constraintEqualToAnchor:topView.topAnchor constant:0.0],
-            [container.bottomAnchor constraintEqualToAnchor:topView.bottomAnchor constant:0.0],
-            [container.leadingAnchor constraintEqualToAnchor:topView.leadingAnchor constant:0.0],
-            [container.trailingAnchor constraintEqualToAnchor:topView.trailingAnchor constant:0.0]
-        ]];
+        [container setNeedsLayout];
         [container layoutIfNeeded];
 
-        // If setActive fired before the view appeared, content was loaded into
-        // the (then detached) container and is already retained. Re-trigger the
-        // load so async decoding re-applies to the now-attached container.
-        if (self.isActive && !self.suppressReloadOnAttach) {
+        AXSLog(@"activate: bg=%@ top=%@ topFrame=%@ appTop=%.0f content=%@ generation=%lu",
+               NSStringFromClass(backgroundView.class), NSStringFromClass(topView.class),
+               NSStringFromCGRect(topView.bounds), axs_reachwall_appTop(),
+               NSStringFromCGRect([container axs_reachwall_contentRect]),
+               (unsigned long)self.requestGeneration);
+
+        if (!alreadyShowing) {
             [self axs_reachwall_loadCurrentWallpaper];
         }
-    } @catch (__unused NSException *exception) {
-        // Never let an exception from a private SpringBoard view escape into
-        // SpringBoard: that is what triggers Safe Mode.
+    } @catch (NSException *exception) {
+        AXSLog(@"activate exception: %@ %@", exception.name, exception.reason);
     }
 }
 
-- (UIView *)axs_reachwall_findTopWallpaperViewInView:(UIView *)root {
-    if (![root isKindOfClass:[UIView class]]) return nil;
-    Ivar ivar = class_getInstanceVariable(object_getClass(root), "_topWallpaperEffectView");
-    if (ivar) {
-        id candidate = object_getIvar(root, ivar);
-        if ([candidate isKindOfClass:[UIView class]]) return candidate;
+- (void)axs_reachwall_refreshLayout {
+    if (![NSThread isMainThread] || !self.isActive) return;
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    UIView *superview = container.superview;
+    if (!superview) return;
+    @try {
+        CGRect target = superview.bounds;
+        if (!CGRectIsEmpty(target) && !CGRectEqualToRect(container.frame, target)) {
+            container.frame = target;
+        }
+        [superview bringSubviewToFront:container];
+        [container setNeedsLayout];
+        [container layoutIfNeeded];
+    } @catch (NSException *exception) {
+        AXSLog(@"layout exception: %@ %@", exception.name, exception.reason);
     }
-    for (UIView *subview in root.subviews) {
-        UIView *found = [self axs_reachwall_findTopWallpaperViewInView:subview];
-        if (found) return found;
-    }
-    return nil;
 }
 
-- (BOOL)axs_reachwall_attachToReachabilityWindowIfNeeded {
+- (void)axs_reachwall_deactivate {
     if (![NSThread isMainThread]) {
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf axs_reachwall_attachToReachabilityWindowIfNeeded];
+            [weakSelf axs_reachwall_deactivate];
         });
-        return NO;
+        return;
     }
-
-    AxsReachWallWallpaperContainer *container = [self axs_reachwall_ensureContainer];
-    if (_axsWindow) return NO;
-
     @try {
-        UIWindow *reachWindow = [self axs_reachwall_findReachabilityWindow];
-        if (!reachWindow) return NO;
-
-        // Attach directly to the live Reachability window with an explicit
-        // top-area frame. Private effect views are unreliable across iOS
-        // builds and were putting the media in the lower (app) half.
+        self.active = NO;
+        self.requestGeneration += 1;
+        [self axs_reachwall_stopVideo];
+        AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+        container.axs_imageView.image = nil;
+        container.axs_imageView.hidden = YES;
+        container.axs_videoView.hidden = YES;
         [container removeFromSuperview];
-        CGRect bounds = reachWindow.bounds;
-        CGFloat offset = [self axs_reachwall_reachabilityOffset];
-        container.frame = CGRectMake(bounds.origin.x, bounds.origin.y,
-                                     bounds.size.width, offset);
-        container.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                     UIViewAutoresizingFlexibleBottomMargin;
-        [reachWindow addSubview:container];
-        [reachWindow bringSubviewToFront:container];
-        [container layoutIfNeeded];
-        return YES;
-    } @catch (__unused NSException *exception) {
-        return NO;
+        AXSLog(@"deactivate");
+    } @catch (NSException *exception) {
+        AXSLog(@"deactivate exception: %@ %@", exception.name, exception.reason);
     }
 }
 
@@ -353,77 +384,22 @@ static dispatch_once_t axsWallpaperCacheOnce;
     self.player = nil;
 }
 
-#pragma mark - Lifecycle
-
-- (void)axs_reachwall_setActive:(BOOL)active manager:(nullable SBReachabilityManager *)manager {
-    if (![NSThread isMainThread]) {
-        __weak typeof(self) weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf axs_reachwall_setActive:active manager:manager];
-        });
-        return;
-    }
-
-    @try {
-        AxsReachWallWallpaperContainer *container = [self axs_reachwall_ensureContainer];
-        // Multiple hooks can report the same activation; avoid rebuilding the
-        // player and reattaching when already showing in the top area.
-        if (active && self.isActive && container.superview) return;
-        self.active = active;
-        self.requestGeneration += 1;
-
-        if (!active) {
-            [self axs_reachwall_stopVideo];
-            container.axs_imageView.image = nil;
-            container.axs_imageView.hidden = YES;
-            container.axs_videoView.hidden = YES;
-            [container removeFromSuperview];
-            self.axsWindow.hidden = YES;
-            self.topWallpaperEffectView = nil;
-            return;
-        }
-
-        // Attach to the real Reachability window with an explicit top frame.
-        // This is the visible window that owns the exposed upper area, so the
-        // wallpaper cannot end up in the lower (app) half.
-        BOOL attached = [self axs_reachwall_attachToReachabilityWindowIfNeeded];
-        if (!attached) {
-            UIWindow *window = [self axs_reachwall_ensureWindow];
-            if (window) {
-                CGRect bounds = window.windowScene.coordinateSpace.bounds;
-                if (CGRectIsEmpty(bounds)) bounds = UIScreen.mainScreen.bounds;
-                window.frame = CGRectMake(bounds.origin.x, bounds.origin.y,
-                                          bounds.size.width,
-                                          [self axs_reachwall_reachabilityOffset]);
-                [container removeFromSuperview];
-                container.frame = window.bounds;
-                container.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                             UIViewAutoresizingFlexibleHeight;
-                [window addSubview:container];
-                [window bringSubviewToFront:container];
-                [container layoutIfNeeded];
-                window.hidden = NO;
-            }
-        }
-        [self axs_reachwall_loadCurrentWallpaper];
-    } @catch (__unused NSException *exception) {
-        // Keep SpringBoard alive even if a media operation unexpectedly throws.
-    }
-}
-
 #pragma mark - Wallpaper loading
 
 - (void)axs_reachwall_loadCurrentWallpaper {
     AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
     NSString *customPath = [config axs_reachwall_customWallpaperPathValue];
     if (customPath.length > 0) {
-        if ([config axs_reachwall_customWallpaperMediaType] == AxsReachWallMediaTypeVideo) {
+        AxsReachWallMediaType type = [config axs_reachwall_customWallpaperMediaType];
+        AXSLog(@"load media type=%lu path=%@", (unsigned long)type, customPath.lastPathComponent);
+        if (type == AxsReachWallMediaTypeVideo) {
             [self axs_reachwall_loadVideoFromPath:customPath];
         } else {
             [self axs_reachwall_loadImageFromPath:customPath];
         }
         return;
     }
+    AXSLog(@"load media: system wallpaper");
     [self axs_reachwall_loadSystemWallpaper];
 }
 
@@ -431,7 +407,8 @@ static dispatch_once_t axsWallpaperCacheOnce;
 // delegate callback is not guaranteed to have fired (e.g. right after a
 // respring), so this is a second source. All calls are runtime-guarded.
 - (nullable UIImage *)axs_reachwall_liveSystemWallpaperImage {
-    id controller = [objc_getClass("SBWallpaperController") performSelector:@selector(sharedInstance)];
+    id controller = [objc_getClass("SBWallpaperController")
+                     performSelector:@selector(sharedInstance)];
     if (!controller) return nil;
 
     SEL sel = NSSelectorFromString(@"_wallpaperViewForVariant:");
@@ -477,6 +454,8 @@ static dispatch_once_t axsWallpaperCacheOnce;
     container.axs_imageView.image = image;
     container.axs_imageView.hidden = (image == nil);
     container.axs_videoView.hidden = YES;
+    AXSLog(@"showImage: %@ frame=%@", image ? @"ok" : @"nil",
+           NSStringFromCGRect(container.axs_imageView.frame));
 }
 
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path {
@@ -511,8 +490,8 @@ static dispatch_once_t axsWallpaperCacheOnce;
         AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
         AVQueuePlayer *player = [[AVQueuePlayer alloc] init];
         AVPlayerLooper *looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:item];
-        // Wallpaper videos should be silent by default, but the user can turn
-        // this off in the PreferenceLoader panel at any time.
+        // Wallpaper videos are silent by default, but the user can turn this
+        // off in the PreferenceLoader panel at any time.
         player.muted = [[AxsReachWallConfig axs_reachwall_shared] axs_reachwall_isVideoMuted];
 
         [self axs_reachwall_stopVideo];
@@ -530,7 +509,10 @@ static dispatch_once_t axsWallpaperCacheOnce;
         container.axs_imageView.image = nil;
         container.axs_videoView.hidden = NO;
         [player play];
-    } @catch (__unused NSException *exception) {
+        AXSLog(@"showVideo: frame=%@ muted=%d",
+               NSStringFromCGRect(container.axs_videoView.frame), player.muted);
+    } @catch (NSException *exception) {
+        AXSLog(@"video exception: %@ %@", exception.name, exception.reason);
         [self axs_reachwall_stopVideo];
         [self axs_reachwall_loadSystemWallpaper];
     }
