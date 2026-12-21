@@ -256,7 +256,16 @@ static dispatch_once_t axsWallpaperCacheOnce;
         UIView *topView = nil;
         UIWindow *reachWindow = nil;
 
-        for (UIWindow *window in app.windows) {
+        // UIApplication.windows is deprecated since iOS 15; collect windows
+        // through the connected window scenes instead.
+        NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+        for (UIScene *scene in app.connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
+            }
+        }
+
+        for (UIWindow *window in windows) {
             BOOL isReach = (reachClass && [window isKindOfClass:reachClass]) ||
                            [NSStringFromClass(window.class) containsString:@"Reachability"];
             if (isReach && !reachWindow) reachWindow = window;
