@@ -137,12 +137,16 @@ static AXSMRGetNowPlayingInfo axs_reachwall_mrGetInfo(void) {
 @property (nonatomic, strong) UIImageView *axs_artworkView;
 @property (nonatomic, strong) UILabel *axs_musicTitleLabel;
 @property (nonatomic, strong) UILabel *axs_musicArtistLabel;
+@property (nonatomic, strong) UIView *axs_quickBar;
+@property (nonatomic, strong) NSArray<UIImageView *> *axs_quickIcons;
 - (CGRect)axs_reachwall_contentRect;   // media strip, extends past the seam
 - (CGRect)axs_reachwall_visibleRect;   // on-screen strip, for the overlays
 - (CGFloat)axs_reachwall_realTop;
 - (void)axs_reachwall_applyConfiguration;
 - (void)axs_reachwall_updateInfoBar;
 - (void)axs_reachwall_updateMusic:(nullable NSDictionary *)info;
+- (NSInteger)axs_reachwall_quickIndexAtPoint:(CGPoint)point;
+- (void)axs_reachwall_setQuickIndexHighlighted:(NSInteger)index;
 @end
 
 static UIView *axs_reachwall_barBackground(void) {
@@ -259,8 +263,57 @@ static UIView *axs_reachwall_barBackground(void) {
         self.axs_artworkView = artwork;
         self.axs_musicTitleLabel = title;
         self.axs_musicArtistLabel = artist;
+
+        // Four round quick-action buttons: pause/resume, next wallpaper, mute
+        // and blur. They are drawn as plain views (the container ignores
+        // touches); SpringBoard's sendEvent: hook hit-tests them manually.
+        UIView *quickBar = [[UIView alloc] initWithFrame:CGRectZero];
+        quickBar.userInteractionEnabled = NO;
+        quickBar.accessibilityElementsHidden = YES;
+        [quickBar setIsAccessibilityElement:NO];
+        NSMutableArray<UIImageView *> *icons = [NSMutableArray array];
+        NSArray<NSString *> *symbols = @[@"pause.fill", @"forward.fill",
+                                         @"speaker.slash.fill", @"wand.and.rays"];
+        for (NSUInteger i = 0; i < symbols.count; i++) {
+            UIView *circle = [[UIView alloc] initWithFrame:CGRectZero];
+            circle.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.34];
+            circle.layer.cornerRadius = 18.0;
+            circle.userInteractionEnabled = NO;
+            UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectZero];
+            icon.contentMode = UIViewContentModeScaleAspectFit;
+            icon.tintColor = UIColor.whiteColor;
+            UIImage *image = [UIImage systemImageNamed:symbols[i]];
+            icon.image = image ?: [UIImage systemImageNamed:@"circle.fill"];
+            icon.userInteractionEnabled = NO;
+            [circle addSubview:icon];
+            [quickBar addSubview:circle];
+            [icons addObject:icon];
+        }
+        [self addSubview:quickBar];
+        self.axs_quickBar = quickBar;
+        self.axs_quickIcons = icons;
+        quickBar.hidden = YES;
     }
     return self;
+}
+
+- (NSInteger)axs_reachwall_quickIndexAtPoint:(CGPoint)point {
+    if (self.axs_quickBar.hidden) return -1;
+    for (NSUInteger i = 0; i < self.axs_quickBar.subviews.count; i++) {
+        UIView *circle = self.axs_quickBar.subviews[i];
+        CGRect frame = [circle convertRect:circle.bounds toView:self];
+        if (CGRectContainsPoint(CGRectInset(frame, -6.0, -6.0), point)) return (NSInteger)i;
+    }
+    return -1;
+}
+
+- (void)axs_reachwall_setQuickIndexHighlighted:(NSInteger)index {
+    for (NSUInteger i = 0; i < self.axs_quickBar.subviews.count; i++) {
+        UIView *circle = self.axs_quickBar.subviews[i];
+        circle.backgroundColor = (i == (NSUInteger)index)
+            ? [UIColor colorWithWhite:1.0 alpha:0.38]
+            : [UIColor colorWithWhite:0.0 alpha:0.34];
+    }
 }
 
 // Verified against MusicStuff/SpringBoard/MSReach.m (ReachPlayer-style tweak):
@@ -305,22 +358,46 @@ static UIView *axs_reachwall_barBackground(void) {
     CGFloat margin = 12.0;
     CGFloat barWidth = MIN(width - margin * 2, 300.0);
     CGFloat barX = visible.origin.x + (width - barWidth) / 2.0;
+    CGFloat topY = visible.origin.y + 10.0;
+    CGFloat bottomY = CGRectGetMaxY(visible) - 10.0;
 
     CGRect infoFrame = CGRectZero;
     if (!self.axs_infoBar.hidden) {
-        CGFloat h = 26.0;
-        CGFloat y = atTop ? visible.origin.y + 10.0
-                          : CGRectGetMaxY(visible) - h - 10.0;
-        infoFrame = CGRectMake(barX, y, barWidth, h);
+        infoFrame = CGRectMake(barX, atTop ? topY : bottomY - 26.0, barWidth, 26.0);
     }
     self.axs_infoBar.frame = infoFrame;
     self.axs_infoLabel.frame = CGRectMake(8.0, 0.0, barWidth - 16.0, 26.0);
 
+    // Quick actions live on the edge opposite the info bar.
+    CGFloat quickW = 196.0, quickH = 36.0;
+    CGFloat quickX = visible.origin.x + (width - quickW) / 2.0;
+    CGRect quickFrame = CGRectZero;
+    if (!self.axs_quickBar.hidden) {
+        quickFrame = CGRectMake(quickX, atTop ? bottomY - quickH : topY, quickW, quickH);
+    }
+    self.axs_quickBar.frame = quickFrame;
+    if (!CGRectIsEmpty(quickFrame)) {
+        CGFloat gap = 8.0;
+        CGFloat itemW = (quickW - gap * 3.0) / 4.0;
+        for (NSUInteger i = 0; i < self.axs_quickBar.subviews.count; i++) {
+            UIView *circle = self.axs_quickBar.subviews[i];
+            circle.frame = CGRectMake(i * (itemW + gap), 0.0, itemW, quickH);
+            if (i < self.axs_quickIcons.count) {
+                self.axs_quickIcons[i].frame =
+                    CGRectMake((itemW - 20.0) / 2.0, (quickH - 20.0) / 2.0, 20.0, 20.0);
+            }
+        }
+    }
+
     CGRect musicFrame = CGRectZero;
     if (!self.axs_musicBar.hidden) {
         CGFloat h = 44.0;
-        CGFloat y = atTop ? CGRectGetMaxY(visible) - h - 10.0
-                          : visible.origin.y + 10.0;
+        CGFloat y;
+        if (atTop) {
+            y = CGRectIsEmpty(quickFrame) ? bottomY - h : quickFrame.origin.y - h - 8.0;
+        } else {
+            y = CGRectIsEmpty(quickFrame) ? topY : CGRectGetMaxY(quickFrame) + 8.0;
+        }
         musicFrame = CGRectMake(barX, y, barWidth, h);
     }
     self.axs_musicBar.frame = musicFrame;
@@ -384,6 +461,7 @@ static UIView *axs_reachwall_barBackground(void) {
     self.axs_infoBar.hidden = !showInfo;
     BOOL showMusic = [config axs_reachwall_boolForKey:@"showMusicBar" defaultValue:YES];
     self.axs_musicBar.hidden = !showMusic || self.axs_musicTitleLabel.text.length == 0;
+    self.axs_quickBar.hidden = ![config axs_reachwall_boolForKey:@"showQuickLaunch" defaultValue:NO];
 
     [self axs_reachwall_updateInfoBar];
     [self setNeedsLayout];
@@ -476,6 +554,13 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 @property (nonatomic, assign) uint64_t lastNetworkBytes;
 @property (nonatomic, assign) NSUInteger playlistIndex;
 @property (nonatomic, strong) NSDate *lastSlideshowSwitch;
+@property (nonatomic, assign) CGPoint gestureStart;
+@property (nonatomic, assign) CGFloat brightnessStart;
+@property (nonatomic, assign) BOOL gestureOnQuickButton;
+@property (nonatomic, assign) BOOL gestureDidSlide;
+@property (nonatomic, assign) NSTimeInterval lastTapTime;
+@property (nonatomic, assign) CGPoint lastTapPoint;
+@property (nonatomic, assign) NSUInteger tapGeneration;
 - (void)axs_reachwall_loadSystemWallpaper;
 - (void)axs_reachwall_loadImageFromPath:(NSString *)path;
 - (void)axs_reachwall_loadVideoFromPath:(NSString *)path;
@@ -493,6 +578,10 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
 - (void)axs_reachwall_stopTimers;
 - (void)axs_reachwall_tick;
 - (void)axs_reachwall_refreshMusic;
+- (BOOL)axs_reachwall_interactionEnabled;
+- (CGPoint)axs_reachwall_containerPointForScreenPoint:(CGPoint)screenPoint;
+- (void)axs_reachwall_performQuickAction:(NSInteger)index;
+- (void)axs_reachwall_handleTapAt:(CGPoint)point;
 @end
 
 @implementation AxsReachWallOverlayController
@@ -793,6 +882,154 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     }
 }
 
+#pragma mark - Gesture interaction
+
+- (BOOL)axs_reachwall_interactionEnabled {
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    return [config axs_reachwall_boolForKey:@"tapToPause" defaultValue:NO] ||
+           [config axs_reachwall_boolForKey:@"doubleTapToNext" defaultValue:NO] ||
+           [config axs_reachwall_boolForKey:@"slideForBrightness" defaultValue:NO] ||
+           [config axs_reachwall_boolForKey:@"showQuickLaunch" defaultValue:NO];
+}
+
+- (BOOL)axs_reachwall_shouldBlockTapToClose {
+    return self.isActive && [self axs_reachwall_interactionEnabled];
+}
+
+// Reachability translates its whole window down by appTop without UIKit
+// reporting it. Undo that hidden translation when mapping a screen-space
+// touch into the container's coordinates (same idea as MSReach.m).
+- (CGPoint)axs_reachwall_containerPointForScreenPoint:(CGPoint)screenPoint {
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    UIWindow *window = container.window;
+    if (!container || !window) return CGPointMake(CGFLOAT_MAX, CGFLOAT_MAX);
+    id<UICoordinateSpace> screen = (window.screen ?: UIScreen.mainScreen).coordinateSpace;
+    CGPoint point = [container convertPoint:screenPoint fromCoordinateSpace:screen];
+    CGFloat reportedTop = [container convertRect:container.bounds
+                               toCoordinateSpace:screen].origin.y;
+    point.y -= [container axs_reachwall_realTop] - reportedTop;
+    return point;
+}
+
+- (void)axs_reachwall_handleEvent:(UIEvent *)event {
+    if (![NSThread isMainThread] || !self.isActive) return;
+    if (![self axs_reachwall_interactionEnabled]) return;
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    if (!container || !container.superview) return;
+    CGRect visible = [container axs_reachwall_visibleRect];
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    BOOL slideEnabled = [config axs_reachwall_boolForKey:@"slideForBrightness" defaultValue:NO];
+
+    @try {
+        for (UITouch *touch in event.allTouches) {
+            if (touch.phase == UITouchPhaseStationary) continue;
+            UIWindow *touchWindow = touch.window;
+            if (!touchWindow) continue;
+            CGPoint local = [touch locationInView:touchWindow];
+            id<UICoordinateSpace> space = (touchWindow.screen ?: UIScreen.mainScreen).coordinateSpace;
+            CGPoint screenPoint = [touchWindow convertPoint:local toCoordinateSpace:space];
+            CGPoint point = [self axs_reachwall_containerPointForScreenPoint:screenPoint];
+            if (!CGRectContainsPoint(visible, point)) continue;
+
+            if (touch.phase == UITouchPhaseBegan) {
+                self.gestureStart = point;
+                self.brightnessStart = UIScreen.mainScreen.brightness;
+                self.gestureDidSlide = NO;
+                self.gestureOnQuickButton = NO;
+                NSInteger quick = [container axs_reachwall_quickIndexAtPoint:point];
+                if (quick >= 0) {
+                    self.gestureOnQuickButton = YES;
+                    [container axs_reachwall_setQuickIndexHighlighted:quick];
+                    [self axs_reachwall_performQuickAction:quick];
+                }
+            } else if (touch.phase == UITouchPhaseMoved) {
+                if (self.gestureOnQuickButton || !slideEnabled) continue;
+                CGFloat dy = point.y - self.gestureStart.y;
+                if (fabs(dy) > 16.0) {
+                    self.gestureDidSlide = YES;
+                    CGFloat height = MAX(visible.size.height, 1.0);
+                    CGFloat brightness = self.brightnessStart - dy / height;
+                    UIScreen.mainScreen.brightness = MIN(MAX(brightness, 0.05), 1.0);
+                }
+            } else if (touch.phase == UITouchPhaseEnded || touch.phase == UITouchPhaseCancelled) {
+                [container axs_reachwall_setQuickIndexHighlighted:-1];
+                if (self.gestureOnQuickButton || self.gestureDidSlide) continue;
+                [self axs_reachwall_handleTapAt:point];
+            }
+        }
+    } @catch (NSException *exception) {
+        AXSLog(@"event exception: %@ %@", exception.name, exception.reason);
+    }
+}
+
+- (void)axs_reachwall_handleTapAt:(CGPoint)point {
+    AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
+    self.tapGeneration += 1;
+    NSUInteger token = self.tapGeneration;
+    NSTimeInterval now = [NSDate date].timeIntervalSinceReferenceDate;
+    BOOL doubleEnabled = [config axs_reachwall_boolForKey:@"doubleTapToNext" defaultValue:NO];
+    BOOL isDouble = doubleEnabled && (now - self.lastTapTime) < 0.35 &&
+                    hypot(point.x - self.lastTapPoint.x, point.y - self.lastTapPoint.y) < 40.0;
+    self.lastTapTime = now;
+    self.lastTapPoint = point;
+    if (isDouble) {
+        self.lastTapTime = 0;
+        [self axs_reachwall_nextWallpaper];
+        return;
+    }
+    if (![config axs_reachwall_boolForKey:@"tapToPause" defaultValue:NO]) return;
+
+    // Delay the single tap so a second tap can cancel it.
+    NSUInteger generation = self.requestGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        AxsReachWallOverlayController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.isActive || generation != strongSelf.requestGeneration) return;
+        if (strongSelf.tapGeneration != token) return;
+        if (strongSelf.player.rate > 0) [strongSelf.player pause];
+        else [strongSelf.player play];
+        AXSLog(@"quick action: toggle pause");
+    });
+}
+
+- (void)axs_reachwall_nextWallpaper {
+    if ([self axs_reachwall_playlist].count < 2) {
+        AXSLog(@"quick action: next wallpaper (only one media file)");
+        return;
+    }
+    self.playlistIndex += 1;
+    self.lastSlideshowSwitch = [NSDate date];
+    [self axs_reachwall_loadCurrentWallpaper];
+    AXSLog(@"quick action: next wallpaper");
+}
+
+- (void)axs_reachwall_performQuickAction:(NSInteger)index {
+    AxsReachWallWallpaperContainer *container = _wallpaperContainer;
+    switch (index) {
+        case 0:
+            if (self.player.rate > 0) [self.player pause];
+            else [self.player play];
+            break;
+        case 1:
+            [self axs_reachwall_nextWallpaper];
+            break;
+        case 2:
+            self.player.muted = !self.player.muted;
+            AXSLog(@"quick action: mute %d", self.player.muted);
+            break;
+        case 3: {
+            CGFloat next = container.axs_blurView.alpha > 0.01 ? 0.0 : 0.6;
+            container.axs_blurView.alpha = next;
+            container.axs_blurView.hidden = next < 0.01;
+            AXSLog(@"quick action: blur %.2f", next);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 #pragma mark - Wallpaper loading
 
 - (NSArray<NSString *> *)axs_reachwall_playlist {
@@ -811,7 +1048,10 @@ static UIView *axs_reachwall_findSubview(UIView *root, Class cls, NSString *need
     AxsReachWallConfig *config = [AxsReachWallConfig axs_reachwall_shared];
     NSString *custom = [config axs_reachwall_customWallpaperPathValue];
     if (custom.length == 0) return nil;
-    if (![config axs_reachwall_boolForKey:@"slideshowEnabled" defaultValue:NO]) return custom;
+    BOOL slideshow = [config axs_reachwall_boolForKey:@"slideshowEnabled" defaultValue:NO];
+    // A manual "next wallpaper" gesture also advances playlistIndex, so honour
+    // it even when automatic slideshow is off.
+    if (!slideshow && self.playlistIndex == 0) return custom;
     NSArray<NSString *> *playlist = [self axs_reachwall_playlist];
     if (playlist.count == 0) return custom;
     return playlist[self.playlistIndex % playlist.count];

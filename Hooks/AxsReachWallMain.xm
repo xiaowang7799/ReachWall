@@ -183,6 +183,35 @@ static void axs_reachwall_update(BOOL active) {
     }
 }
 
+// Tapping the exposed upper area normally dismisses Reachability. While any
+// gesture action is enabled we keep it open so taps can reach our controls.
+// Swiping up from the bottom edge still closes it.
+- (void)_tapToDeactivateReachability:(id)gesture {
+    @try {
+        if ([[AxsReachWallOverlayController axs_reachwall_shared]
+                axs_reachwall_shouldBlockTapToClose]) {
+            return;
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    %orig(gesture);
+}
+
+%end
+
+// Observe SpringBoard's event stream without consuming anything. The overlay
+// ignores touches; this hook hit-tests the measured upper strip manually and
+// applies the hidden Reachability window translation to the coordinates.
+%hook UIApplication
+
+- (void)sendEvent:(UIEvent *)event {
+    @try {
+        [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_handleEvent:event];
+    } @catch (__unused NSException *exception) {
+    }
+    %orig(event);
+}
+
 %end
 
 // Constructor does Foundation-only work: creating UIKit objects here can crash

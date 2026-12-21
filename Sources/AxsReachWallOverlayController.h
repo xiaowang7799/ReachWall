@@ -18,6 +18,13 @@ NS_ASSUME_NONNULL_BEGIN
 // moves its window (UIKit does not report that translation).
 - (void)axs_reachwall_refreshLayout;
 
+// Observed from SpringBoard's sendEvent:; performs gesture actions in the
+// exposed upper strip without consuming any system events.
+- (void)axs_reachwall_handleEvent:(UIEvent *)event;
+// Suppresses Reachability's tap-to-close while gesture actions are enabled,
+// otherwise a tap in the upper strip would dismiss the UI mid-interaction.
+- (BOOL)axs_reachwall_shouldBlockTapToClose;
+
 // Caches the raw system wallpaper data observed from SBWallpaperController.
 // Class method on purpose: the wallpaper hook can run before UIKit is safe to
 // use, so caching must not create the overlay singleton (which owns UIKit views).
