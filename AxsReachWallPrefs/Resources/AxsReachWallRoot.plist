@@ -16,6 +16,20 @@
             <key>defaults</key><string>com.axs.reachwall</string>
             <key>default</key><true/>
         </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>省电模式（降低刷新频率）</string>
+            <key>key</key><string>lowPowerMode</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>写入诊断日志</string>
+            <key>key</key><string>diagnosticsEnabled</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><false/>
+        </dict>
 
         <dict>
             <key>cell</key><string>PSGroupCell</string>
@@ -100,12 +114,26 @@
         <dict>
             <key>cell</key><string>PSGroupCell</string>
             <key>label</key><string>信息叠加条</string>
-            <key>footerText</key><string>在壁纸上方显示电量、实时网速、时间与自定义文字。</string>
+            <key>footerText</key><string>默认贴屏幕边缘竖排逐行显示，避开灵动岛；关闭「竖排逐行」可恢复居中横条。</string>
         </dict>
         <dict>
             <key>cell</key><string>PSSwitchCell</string>
             <key>label</key><string>显示信息条</string>
             <key>key</key><string>showInfoBar</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>竖排逐行（避开灵动岛）</string>
+            <key>key</key><string>infoVertical</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>靠左显示（关闭则靠右）</string>
+            <key>key</key><string>infoOnLeft</string>
             <key>defaults</key><string>com.axs.reachwall</string>
             <key>default</key><true/>
         </dict>
@@ -149,12 +177,19 @@
         <dict>
             <key>cell</key><string>PSGroupCell</string>
             <key>label</key><string>音乐与交互</string>
-            <key>footerText</key><string>交互类开关需配合触摸穿透，在后续版本逐步开放。</string>
+            <key>footerText</key><string>开启播放控制或任意交互开关后，点击上半屏不再关闭便捷访问，仍可从屏幕底部上滑关闭。</string>
         </dict>
         <dict>
             <key>cell</key><string>PSSwitchCell</string>
             <key>label</key><string>显示音乐信息</string>
             <key>key</key><string>showMusicBar</string>
+            <key>defaults</key><string>com.axs.reachwall</string>
+            <key>default</key><true/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>显示播放控制（上/下曲、暂停）</string>
+            <key>key</key><string>showMusicControls</string>
             <key>defaults</key><string>com.axs.reachwall</string>
             <key>default</key><true/>
         </dict>

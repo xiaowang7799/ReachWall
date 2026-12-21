@@ -188,7 +188,11 @@ static void axs_reachwall_update(BOOL active) {
 // Swiping up from the bottom edge still closes it.
 - (void)_tapToDeactivateReachability:(id)gesture {
     @try {
-        if ([[AxsReachWallOverlayController axs_reachwall_shared]
+        // Cheap C flag first: this hook fires on every tap while Reachability
+        // is open, so avoid constructing the overlay singleton when no
+        // interactive feature is enabled.
+        if (axs_reachwall_interactionsActive() &&
+            [[AxsReachWallOverlayController axs_reachwall_shared]
                 axs_reachwall_shouldBlockTapToClose]) {
             return;
         }
@@ -206,7 +210,11 @@ static void axs_reachwall_update(BOOL active) {
 
 - (void)sendEvent:(UIEvent *)event {
     @try {
-        [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_handleEvent:event];
+        // sendEvent: is a hot path. Skip everything (including the singleton
+        // lookup) when no gesture/music-control feature is enabled.
+        if (axs_reachwall_interactionsActive()) {
+            [[AxsReachWallOverlayController axs_reachwall_shared] axs_reachwall_handleEvent:event];
+        }
     } @catch (__unused NSException *exception) {
     }
     %orig(event);

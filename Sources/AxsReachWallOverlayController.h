@@ -2,6 +2,11 @@
 
 #import <UIKit/UIKit.h>
 
+// Cached flag for SpringBoard's hot sendEvent: / tap-to-close hooks. Updated
+// only when preferences change, so no Objective-C work happens per touch when
+// every interactive feature is off.
+BOOL axs_reachwall_interactionsActive(void);
+
 NS_ASSUME_NONNULL_BEGIN
 
 @interface AxsReachWallOverlayController : NSObject
