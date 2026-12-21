@@ -186,7 +186,9 @@ static dispatch_once_t axsWallpaperCacheOnce;
     if (!scene) return nil;
 
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
-    window.windowLevel = UIWindowLevelStatusBar - 1;
+    // Above the Reachability background window, which is opaque and would
+    // otherwise hide this window completely.
+    window.windowLevel = UIWindowLevelAlert + 100;
     window.backgroundColor = [UIColor clearColor];
     window.userInteractionEnabled = NO;
     window.hidden = YES;
@@ -409,8 +411,12 @@ static dispatch_once_t axsWallpaperCacheOnce;
                                       bounds.size.width,
                                       [self axs_reachwall_reachabilityOffset]);
             [container removeFromSuperview];
+            container.frame = window.bounds;
+            container.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                         UIViewAutoresizingFlexibleHeight;
             [window addSubview:container];
             [window bringSubviewToFront:container];
+            [container layoutIfNeeded];
             window.hidden = NO;
         } else {
             [self axs_reachwall_attachToReachabilityWindowIfNeeded];
