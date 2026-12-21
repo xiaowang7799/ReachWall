@@ -4,8 +4,15 @@
 
 // Cached flag for SpringBoard's hot sendEvent: / tap-to-close hooks. Updated
 // only when preferences change, so no Objective-C work happens per touch when
-// every interactive feature is off.
+// every interactive feature is off. Hooks are compiled as Objective-C++, so
+// the C function needs explicit C linkage.
+#ifdef __cplusplus
+extern "C" {
+#endif
 BOOL axs_reachwall_interactionsActive(void);
+#ifdef __cplusplus
+}
+#endif
 
 NS_ASSUME_NONNULL_BEGIN
 
